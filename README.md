@@ -1,0 +1,55 @@
+# Narrator
+
+Narrator is a lightweight, headless Windows system tray utility written in C# (.NET 10) that reads clipboard text aloud using Azure AI Speech neural voices.
+
+## Features
+
+- Runs silently in the Windows system tray with no main window and only two menu actions: **Reload configuration** and **Exit**.
+- Integrates directly with Azure AI Speech via `Microsoft.CognitiveServices.Speech` with configurable region, subscription key, and voice (default `zh-CN-XiaoxiaoMultilingualNeural`).
+- Uses a single standard Windows global hotkey (`RegisterHotKey`, default `Ctrl+Shift+;`) to start reading clipboard text when idle or stop playback immediately when speaking.
+- Performs a silent no-op (no sound, no popup, no Azure request) when the clipboard is empty, whitespace-only, non-text, or empty after text processing.
+- Applies ordered, configurable text and regex replacement rules (including Markdown cleanup and custom pronunciations) before generating XML-safe W3C SSML with optional speech rate, pitch, and CJK/Latin boundary breaks.
+
+## Prerequisites
+
+- Windows 10/11 (x64)
+- .NET 10 SDK (`net10.0-windows` / `Microsoft.WindowsDesktop.App 10.0`)
+- Microsoft Visual C++ Redistributable (x64), required by the native `Microsoft.CognitiveServices.Speech` SDK binaries
+- An Azure AI Speech resource (subscription key and region)
+
+## Setup and Running
+
+1. Build the solution:
+
+```powershell
+dotnet build Narrator.sln -c Release
+```
+
+2. Copy `src\Narrator.App\config.example.json` to `config.json` in the executable output directory (for example, `src\Narrator.App\bin\Release\net10.0-windows\config.json`).
+3. Edit `config.json` and replace `YOUR_AZURE_SPEECH_KEY`, `region`, and any optional `hotkey`, `ssml`, or `textProcessing` settings.
+4. Launch `Narrator.exe`.
+5. Copy text to the clipboard and press `Ctrl+Shift+;` (or your configured hotkey) to start speaking, then press it again at any time to stop immediately.
+6. After editing `config.json`, right-click the tray icon and choose **Reload configuration** to apply changes without restarting.
+
+## Configuration Reference
+
+- `azureSpeech.key`: Required Azure AI Speech subscription key (never committed; `config.json` is excluded via `.gitignore`).
+- `azureSpeech.region`: Required Azure Speech region identifier (for example, `southeastasia`).
+- `azureSpeech.voiceName`: Optional neural voice name (defaults to `zh-CN-XiaoxiaoMultilingualNeural`).
+- `hotkey`: Optional global hotkey chord requiring at least one modifier (defaults to `Ctrl+Shift+;`).
+- `ssml.lang`: Optional BCP-47 language tag (defaults to the locale prefix of `voiceName`).
+- `ssml.rate`: Optional Azure `<prosody rate>` value: named (`default`, `x-slow`, `slow`, `medium`, `fast`, `x-fast`), relative percentage (`-50%` to `+100%`), or multiplier (`0.5` to `2.0`).
+- `ssml.pitch`: Optional Azure `<prosody pitch>` value: named, relative percentage (`-50%` to `+50%`), or signed `Hz`/`st` offset.
+- `ssml.cjkLatinBreakMs`: Optional pause duration in milliseconds (`0`–`2000`) inserted at CJK/Latin boundaries (`0` disables breaks).
+- `ssml.maxChunkLength`: Optional maximum characters per synthesis chunk (`200`–`10000`, default `2000`).
+- `textProcessing.rules`: Optional ordered array of replacement rules (`name`, `pattern`, `replacement`, `isRegex`, `ignoreCase`, `enabled`).
+
+## Testing
+
+Run all unit and Windows integration tests:
+
+```powershell
+dotnet test Narrator.sln
+```
+
+See [docs/design.md](docs/design.md) for the full architecture and design specification.

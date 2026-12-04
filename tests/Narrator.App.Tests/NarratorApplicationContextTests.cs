@@ -1,0 +1,330 @@
+using System.Diagnostics;
+using Narrator.App.Hotkey;
+using Narrator.Core.Config;
+using Narrator.Core.Diagnostics;
+using Narrator.Core.Hotkey;
+using Narrator.Core.Playback;
+using Xunit;
+
+namespace Narrator.App.Tests;
+
+public sealed class NarratorApplicationContextTests
+{
+    private static string WriteTempConfig(string key, string region = "southeastasia", string hotkey = "Ctrl+Shift+;")
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"narrator-test-{Guid.NewGuid():N}.json");
+        File.WriteAllText(
+            path,
+            $$"""
+              {
+                "azureSpeech": {
+                  "key": "{{key}}",
+                  "region": "{{region}}"
+                },
+                "hotkey": "{{hotkey}}"
+              }
+              """);
+        return path;
+    }
+
+    private static void RunOnWinFormsStaThread(Func<Task> testBody)
+    {
+        Exception? failure = null;
+
+        var thread = new Thread(() =>
+        {
+            SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+            using var pumpContext = new ApplicationContext();
+
+            SynchronizationContext.Current!.Post(async _ =>
+            {
+                try
+                {
+                    await testBody();
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+                finally
+                {
+                    pumpContext.ExitThread();
+                }
+            }, null);
+
+            Application.Run(pumpContext);
+        });
+
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        Assert.True(thread.Join(TimeSpan.FromSeconds(15)), "WinForms STA test thread timed out.");
+        Assert.Null(failure);
+    }
+
+    [Fact]
+    public void Reload_WhenEngineFactoryThrows_PreservesPreviousConfigEngineAndHotkey()
+    {
+        string configPath = WriteTempConfig("key-v1", hotkey: "Ctrl+Shift+;");
+        try
+        {
+            RunOnWinFormsStaThread(async () =>
+            {
+                var hotkey = new FakeGlobalHotkey();
+                var createdEngines = new List<StubSpeechEngine>();
+                int factoryCalls = 0;
+
+                using var context = new NarratorApplicationContext(
+                    configPath,
+                    NullAppLogger.Instance,
+                    new StubClipboardReader("hello"),
+                    hotkey,
+                    (_, _) =>
+                    {
+                        factoryCalls++;
+                        if (factoryCalls == 2)
+                        {
+                            throw new InvalidOperationException("Simulated SDK init failure");
+                        }
+
+                        var eng = new StubSpeechEngine();
+                        createdEngines.Add(eng);
+                        return eng;
+                    },
+                    reloadStopTimeout: TimeSpan.FromSeconds(1),
+                    exitTotalTimeout: TimeSpan.FromSeconds(1));
+
+                Assert.Single(createdEngines);
+                Assert.Equal("key-v1", context.ActiveConfig!.AzureSpeech.Key);
+                Assert.Equal("Ctrl+Shift+;", hotkey.CurrentChord!.Value.DisplayText);
+
+                File.WriteAllText(
+                    configPath,
+                    """{ "azureSpeech": { "key": "key-v2", "region": "eastus" }, "hotkey": "Alt+F9" }""");
+
+                await context.ReloadConfigurationAsync();
+
+                Assert.Equal("key-v1", context.ActiveConfig!.AzureSpeech.Key);
+                Assert.Same(createdEngines[0], context.ActiveEngine);
+                Assert.False(createdEngines[0].Disposed);
+                Assert.Equal("Ctrl+Shift+;", hotkey.CurrentChord!.Value.DisplayText);
+            });
+        }
+        finally
+        {
+            File.Delete(configPath);
+        }
+    }
+
+    [Fact]
+    public void Reload_WhenNewHotkeyFailsRegistration_RestoresPreviousHotkey()
+    {
+        string configPath = WriteTempConfig("key-v1", hotkey: "Ctrl+Shift+;");
+        try
+        {
+            RunOnWinFormsStaThread(async () =>
+            {
+                var hotkey = new FakeGlobalHotkey
+                {
+                    FailPredicate = chord => chord.VirtualKey == 0x78u, // Fail F9
+                };
+
+                using var context = new NarratorApplicationContext(
+                    configPath,
+                    NullAppLogger.Instance,
+                    new StubClipboardReader("hello"),
+                    hotkey,
+                    (_, _) => new StubSpeechEngine(),
+                    reloadStopTimeout: TimeSpan.FromSeconds(1),
+                    exitTotalTimeout: TimeSpan.FromSeconds(1));
+
+                Assert.Equal("Ctrl+Shift+;", hotkey.CurrentChord!.Value.DisplayText);
+
+                File.WriteAllText(
+                    configPath,
+                    """{ "azureSpeech": { "key": "key-v2", "region": "eastus" }, "hotkey": "Alt+F9" }""");
+
+                await context.ReloadConfigurationAsync();
+
+                Assert.True(hotkey.IsRegistered);
+                Assert.Equal("Ctrl+Shift+;", hotkey.CurrentChord!.Value.DisplayText);
+                Assert.Equal("key-v2", context.ActiveConfig!.AzureSpeech.Key);
+            });
+        }
+        finally
+        {
+            File.Delete(configPath);
+        }
+    }
+
+    [Fact]
+    public void Reload_WhenStopTimesOut_AbortsReloadWithoutDisposingActiveEngine()
+    {
+        string configPath = WriteTempConfig("key-v1");
+        try
+        {
+            RunOnWinFormsStaThread(async () =>
+            {
+                var hotkey = new FakeGlobalHotkey();
+                var speakStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var neverFinishSpeak = new TaskCompletionSource<SpeechSynthesisOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var createdEngines = new List<StubSpeechEngine>();
+
+                using var context = new NarratorApplicationContext(
+                    configPath,
+                    NullAppLogger.Instance,
+                    new StubClipboardReader("speak forever"),
+                    hotkey,
+                    (_, _) =>
+                    {
+                        var eng = new StubSpeechEngine(onSpeak: (_, _) =>
+                        {
+                            speakStarted.TrySetResult();
+                            return neverFinishSpeak.Task;
+                        });
+                        createdEngines.Add(eng);
+                        return eng;
+                    },
+                    reloadStopTimeout: TimeSpan.FromMilliseconds(80),
+                    exitTotalTimeout: TimeSpan.FromMilliseconds(80));
+
+                hotkey.RaisePressed();
+                await speakStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                File.WriteAllText(
+                    configPath,
+                    """{ "azureSpeech": { "key": "key-v2", "region": "eastus" } }""");
+
+                await context.ReloadConfigurationAsync();
+
+                Assert.Equal(2, createdEngines.Count);
+                Assert.Same(createdEngines[0], context.ActiveEngine);
+                Assert.False(createdEngines[0].Disposed, "Active engine must not be disposed when stop timed out.");
+                Assert.True(createdEngines[1].Disposed, "Unused replacement engine must be disposed when reload aborts.");
+                Assert.Equal("key-v1", context.ActiveConfig!.AzureSpeech.Key);
+
+                neverFinishSpeak.TrySetResult(SpeechSynthesisOutcome.CanceledByUser);
+            });
+        }
+        finally
+        {
+            File.Delete(configPath);
+        }
+    }
+
+    [Fact]
+    public void Exit_InterruptingInFlightReloadAndUnstoppablePlayback_MeetsDeadlineAndSkipsEngineDisposal()
+    {
+        string configPath = WriteTempConfig("key-v1");
+        try
+        {
+            RunOnWinFormsStaThread(async () =>
+            {
+                var hotkey = new FakeGlobalHotkey();
+                var speakStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var neverFinishSpeak = new TaskCompletionSource<SpeechSynthesisOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var createdEngines = new List<StubSpeechEngine>();
+
+                using var context = new NarratorApplicationContext(
+                    configPath,
+                    NullAppLogger.Instance,
+                    new StubClipboardReader("stuck utterance"),
+                    hotkey,
+                    (_, _) =>
+                    {
+                        var eng = new StubSpeechEngine(onSpeak: (_, _) =>
+                        {
+                            speakStarted.TrySetResult();
+                            return neverFinishSpeak.Task;
+                        });
+                        createdEngines.Add(eng);
+                        return eng;
+                    },
+                    reloadStopTimeout: TimeSpan.FromSeconds(10),
+                    exitTotalTimeout: TimeSpan.FromMilliseconds(150));
+
+                hotkey.RaisePressed();
+                await speakStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                File.WriteAllText(
+                    configPath,
+                    """{ "azureSpeech": { "key": "key-v2", "region": "eastus" } }""");
+
+                // Start a reload with a 10s stop timeout, then immediately trigger Exit with a 150ms deadline.
+                Task reloadTask = context.ReloadConfigurationAsync();
+
+                var sw = Stopwatch.StartNew();
+                await context.ExitApplicationAsync();
+                sw.Stop();
+
+                await reloadTask.WaitAsync(TimeSpan.FromSeconds(2));
+
+                Assert.True(sw.ElapsedMilliseconds < 1500, $"Exit took {sw.ElapsedMilliseconds}ms instead of interrupting reload within deadline.");
+                Assert.False(createdEngines[0].Disposed, "Active engine must not be disposed when playback did not drain before exit timeout.");
+
+                neverFinishSpeak.TrySetResult(SpeechSynthesisOutcome.CanceledByUser);
+            });
+        }
+        finally
+        {
+            File.Delete(configPath);
+        }
+    }
+
+    private sealed class StubClipboardReader(string? text) : IClipboardReader
+    {
+        public string? TryReadText() => text;
+    }
+
+    private sealed class FakeGlobalHotkey : IGlobalHotkey
+    {
+        public event EventHandler? HotkeyPressed;
+        public bool IsRegistered { get; private set; }
+        public HotkeyChord? CurrentChord { get; private set; }
+        public Func<HotkeyChord, bool>? FailPredicate { get; set; }
+
+        public bool Register(HotkeyChord chord, out int win32Error)
+        {
+            if (FailPredicate?.Invoke(chord) == true)
+            {
+                win32Error = 1409; // ERROR_HOTKEY_ALREADY_REGISTERED
+                IsRegistered = false;
+                CurrentChord = null;
+                return false;
+            }
+
+            win32Error = 0;
+            IsRegistered = true;
+            CurrentChord = chord;
+            return true;
+        }
+
+        public void Unregister()
+        {
+            IsRegistered = false;
+            CurrentChord = null;
+        }
+
+        public void RaisePressed() => HotkeyPressed?.Invoke(this, EventArgs.Empty);
+
+        public void Dispose() => Unregister();
+    }
+
+    private sealed class StubSpeechEngine : ISpeechEngine
+    {
+        private readonly Func<string, CancellationToken, Task<SpeechSynthesisOutcome>> _onSpeak;
+
+        public StubSpeechEngine(Func<string, CancellationToken, Task<SpeechSynthesisOutcome>>? onSpeak = null)
+        {
+            _onSpeak = onSpeak ?? ((_, _) => Task.FromResult(SpeechSynthesisOutcome.Completed));
+        }
+
+        public bool Disposed { get; private set; }
+
+        public Task<SpeechSynthesisOutcome> SpeakSsmlAsync(string ssml, CancellationToken cancellationToken)
+            => _onSpeak(ssml, cancellationToken);
+
+        public Task StopAsync() => Task.CompletedTask;
+
+        public void Dispose() => Disposed = true;
+    }
+}

@@ -1,0 +1,90 @@
+{
+  "azureSpeech": {
+    "key": "YOUR_AZURE_SPEECH_KEY",
+    "region": "southeastasia",
+    "voiceName": "zh-CN-XiaoxiaoMultilingualNeural"
+  },
+  "hotkey": "Ctrl+Shift+;",
+  "ssml": {
+    "lang": "zh-CN",
+    "rate": "1.0",
+    "pitch": "default",
+    "cjkLatinBreakMs": 80,
+    "maxChunkLength": 2000
+  },
+  "textProcessing": {
+    "rules": [
+      {
+        "name": "Strip fenced code blocks",
+        "pattern": "(?m)^```[^\\n]*\\n[\\s\\S]*?^```[ \\t]*$",
+        "replacement": " ",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Markdown images to alt text",
+        "pattern": "(?<!\\\\)!\\[([^\\]]*)\\]\\((?:[^()\\s]|\\([^()\\s]*\\))*\\)",
+        "replacement": "$1",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Markdown inline links to text",
+        "pattern": "(?<!\\\\)\\[([^\\]]+)\\]\\((?:[^()\\s]|\\([^()\\s]*\\))*\\)",
+        "replacement": "$1",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip inline code backticks",
+        "pattern": "(?<!\\\\)`([^`\\n]+)`",
+        "replacement": "$1",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip Markdown heading markers",
+        "pattern": "(?m)^[ \\t]{0,3}#{1,6}[ \\t]+",
+        "replacement": "",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip Markdown bold-italic asterisks",
+        "pattern": "(?<![*\\\\])\\*\\*\\*(?=\\S)([^\\n*]+?)(?<=\\S)(?<!\\\\)\\*\\*\\*(?!\\*)",
+        "replacement": "$1",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip Markdown bold markers",
+        "pattern": "(?<![*\\\\])\\*\\*(?=\\S)([^\\n]+?)(?<=\\S)(?<!\\\\)\\*\\*(?!\\*)|(?<![\\w_\\\\])__(?=\\S)([^\\n]+?)(?<=\\S)(?<!\\\\)__(?![\\w_])",
+        "replacement": "$1$2",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip Markdown strikethrough markers",
+        "pattern": "(?<!\\\\)~~(?=\\S)([^\\n]+?)(?<=\\S)(?<!\\\\)~~",
+        "replacement": "$1",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip Markdown italic markers",
+        "pattern": "(?<![*\\\\])\\*(?=\\S)([^\\n*]+?)(?<=\\S)(?<!\\\\)\\*(?!\\*)|(?<![\\w_\\\\])_(?=\\S)([^\\n_]+?)(?<=\\S)(?<!\\\\)_(?![\\w_])",
+        "replacement": "$1$2",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Pronounce SAPI",
+        "pattern": "\\bSAPI\\b",
+        "replacement": "S A P I",
+        "isRegex": true,
+        "ignoreCase": true,
+        "enabled": true
+      }
+    ]
+  }
+}

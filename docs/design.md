@@ -1,0 +1,518 @@
+# Narrator — Project Design Document
+
+## 1. Overview
+
+Narrator is a headless Windows desktop utility written in C# (.NET 10) that reads clipboard text aloud using Azure AI Speech neural voices.
+It runs solely as a Windows system tray icon with no main window and responds to a single configurable global hotkey to start speaking or stop playback immediately.
+
+### Goals
+
+- Provide a zero-window Windows tray application (`net10.0-windows`, `WinExe`, WinForms `ApplicationContext`) with **Reload configuration** and **Exit** tray menu items.
+- Integrate directly with Azure AI Speech via `Microsoft.CognitiveServices.Speech` using a configurable subscription key, region, and voice name (defaulting to `zh-CN-XiaoxiaoMultilingualNeural`).
+- Register a single configurable standard Windows global hotkey (`RegisterHotKey`, default `Ctrl+Shift+;`) that starts speaking clipboard text when idle and interrupts playback immediately when busy.
+- Perform a silent no-op (no speech, no sound or popup, no Azure request) whenever the clipboard has no usable text, including empty, whitespace-only, non-text (images, files), or text that becomes empty after text processing and sanitization.
+- Run a configurable text processing and W3C SSML pipeline supporting ordered replacement rules, XML escaping, speech rate, pitch, and optional CJK/Latin boundary breaks.
+- Load and live-reload `config.json` from the executable directory without restarting the process.
+
+### Non-Goals
+
+- Main application windows, configuration dialogs, or balloon/toast popups during normal operation.
+- SAPI 5, `NaturalVoiceSAPIAdapter`, or local/offline TTS fallbacks.
+- Low-level keyboard hooks (`WH_KEYBOARD_LL`).
+- Automatic background clipboard monitoring.
+
+## 2. Technology Stack and Solution Layout
+
+- **SDK and Target Frameworks**: .NET 10 SDK (`net10.0-windows` for `Narrator.App` and `Narrator.App.Tests`; `net10.0` for `Narrator.Core` and `Narrator.Core.Tests`).
+- **Compiler Settings**: C# with `<Nullable>enable</Nullable>`, `<ImplicitUsings>enable</ImplicitUsings>`, and `<TreatWarningsAsErrors>true</TreatWarningsAsErrors>`.
+- **Packages**:
+  - `Narrator.App`: `Microsoft.CognitiveServices.Speech` (`1.53.1`).
+  - `Narrator.Core`: no external NuGet dependencies.
+  - `Narrator.Core.Tests` and `Narrator.App.Tests`: `Microsoft.NET.Test.Sdk`, `xunit`, `xunit.runner.visualstudio`.
+
+```text
+narrator/
+├── .gitignore
+├── README.md
+├── Narrator.sln
+├── docs/
+│   └── design.md
+├── src/
+│   ├── Narrator.Core/
+│   │   ├── Narrator.Core.csproj
+│   │   ├── Config/
+│   │   │   ├── AppConfig.cs
+│   │   │   ├── ConfigLoader.cs
+│   │   │   └── ConfigLoadResult.cs
+│   │   ├── Diagnostics/
+│   │   │   └── IAppLogger.cs
+│   │   ├── Hotkey/
+│   │   │   ├── HotkeyChord.cs
+│   │   │   ├── HotkeyModifiers.cs
+│   │   │   └── HotkeyParser.cs
+│   │   ├── Playback/
+│   │   │   ├── IClipboardReader.cs
+│   │   │   ├── ISpeechEngine.cs
+│   │   │   ├── SpeechSynthesisOutcome.cs
+│   │   │   ├── PlaybackState.cs
+│   │   │   └── PlaybackCoordinator.cs
+│   │   └── TextProcessing/
+│   │       ├── TextProcessingPipeline.cs
+│   │       ├── UnicodeSanitizer.cs
+│   │       ├── TextChunker.cs
+│   │       └── SsmlBuilder.cs
+│   └── Narrator.App/
+│       ├── Narrator.App.csproj
+│       ├── config.example.json
+│       ├── Program.cs
+│       ├── NarratorApplicationContext.cs
+│       ├── Clipboard/
+│       │   └── WinFormsClipboardReader.cs
+│       ├── Diagnostics/
+│       │   └── FileAppLogger.cs
+│       ├── Hotkey/
+│       │   ├── IGlobalHotkey.cs
+│       │   ├── NativeMethods.cs
+│       │   └── GlobalHotkeyWindow.cs
+│       ├── Speech/
+│       │   └── AzureSpeechEngine.cs
+│       └── UI/
+│           └── TrayIconFactory.cs
+└── tests/
+    ├── Narrator.Core.Tests/
+    │   ├── Narrator.Core.Tests.csproj
+    │   ├── ConfigLoaderTests.cs
+    │   ├── HotkeyParserTests.cs
+    │   ├── TextProcessingPipelineTests.cs
+    │   ├── UnicodeSanitizerTests.cs
+    │   ├── TextChunkerTests.cs
+    │   ├── SsmlBuilderTests.cs
+    │   └── PlaybackCoordinatorTests.cs
+    └── Narrator.App.Tests/
+        ├── Narrator.App.Tests.csproj
+        ├── GlobalHotkeyWindowTests.cs
+        ├── TrayIconFactoryTests.cs
+        ├── AzureSpeechEngineTests.cs
+        └── NarratorApplicationContextTests.cs
+```
+
+Separating platform-independent logic into `Narrator.Core` allows unit testing of configuration loading, hotkey parsing, text processing, SSML generation, chunking, and playback concurrency without WinForms handles or live Azure credentials.
+
+## 3. Architecture and Component Contracts
+
+```text
+┌───────────────────────────┐         ┌─────────────────────────────┐
+│ GlobalHotkeyWindow        │         │ NotifyIcon + ContextMenu    │
+│ Win32 RegisterHotKey      │         │ Reload configuration / Exit │
+└─────────────┬─────────────┘         └──────────────┬──────────────┘
+              │ WM_HOTKEY (UI STA)                   │ Menu click (UI STA)
+              ▼                                      ▼
+┌───────────────────────────────────────────────────────────────────┐
+│ NarratorApplicationContext (UI STA thread, lifecycle gate)        │
+├─────────────────────────────┬─────────────────────────────────────┤
+│ WinFormsClipboardReader     │ ConfigLoader + Hotkey re-binding    │
+│ (reads on UI STA thread)    │ + AzureSpeechEngine swap            │
+└─────────────┬───────────────┴──────────────────────┬──────────────┘
+              │ rawText (only when Idle)             │ config + engine
+              ▼                                      ▼
+┌───────────────────────────────────────────────────────────────────┐
+│ PlaybackCoordinator (background session)                          │
+│ Preparing ─► TextProcessingPipeline ─► UnicodeSanitizer ─►        │
+│ TextChunker (SSML byte & pause budgets) ─► SsmlBuilder ─► Speaking│
+└─────────────────────────────┬─────────────────────────────────────┘
+                              │ SpeakSsmlAsync / StopAsync
+                              ▼
+┌───────────────────────────────────────────────────────────────────┐
+│ AzureSpeechEngine (Microsoft.CognitiveServices.Speech)            │
+│ Default Windows Audio Output                                      │
+└───────────────────────────────────────────────────────────────────┘
+```
+
+### 3.1 Process Startup and Single Instance (`Program`)
+
+- `Main` is annotated with `[STAThread]` so WinForms, COM clipboard APIs, and `NotifyIcon` run on a Single-Threaded Apartment.
+- On startup, `Program` creates a named `Mutex` (`Local\Narrator_SingleInstance_Mutex`, `initiallyOwned: true`, `out bool createdNew`).
+- If `createdNew` is `false`, the process exits immediately with exit code `0` and shows no UI.
+- `ApplicationConfiguration.Initialize()` runs first, followed immediately by explicit installation of a `WindowsFormsSynchronizationContext` via `SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext())` before instantiating `NarratorApplicationContext` so UI-thread marshaling is guaranteed even before any `Control` handle is created.
+- `NarratorApplicationContext` captures that UI `SynchronizationContext` in its constructor before subscribing to background events or starting asynchronous lifecycle operations.
+- A `try/finally` block disposes `NarratorApplicationContext` and releases/disposes the `Mutex` on exit.
+
+### 3.2 System Tray Host and Lifecycle Serialization (`NarratorApplicationContext`)
+
+- `NarratorApplicationContext` inherits from `System.Windows.Forms.ApplicationContext` and never creates a visible `Form`.
+- It creates a `NotifyIcon` with a programmatically generated icon (`TrayIconFactory`, 32x32 icon converted via `GetHicon` with `DestroyIcon` cleanup of the temporary native handle after cloning) and a `ContextMenuStrip` containing two items: **Reload configuration** and **Exit**.
+- Tray tooltip text is capped to WinForms' 63-character limit and updated exclusively on the UI thread via the captured `SynchronizationContext`:
+  - `Narrator` when idle with valid config and active hotkey.
+  - `Narrator - Speaking` when preparing or speaking.
+  - `Narrator - Config error` when no valid configuration is loaded.
+  - `Narrator - Hotkey error` when configuration is valid but hotkey registration failed.
+- All UI callbacks check a `_disposed` flag on the UI thread before touching `NotifyIcon` or menu items so late background notifications never access disposed WinForms controls.
+- All `async void` WinForms event handlers (hotkey press, **Reload configuration**, and **Exit**) wrap their entire body in `try/catch` to log unexpected exceptions and keep the message pump alive.
+- **Lifecycle gate and shutdown cancellation**:
+  - A `SemaphoreSlim(1, 1)` (`_lifecycleGate`), a `_isExiting` flag, and a `_shutdownCts` (`CancellationTokenSource`) serialize **Reload configuration** and **Exit**, while `PlaybackCoordinator.PauseAdmission()` prevents new playback from starting during reload or exit.
+  - Duplicate **Reload configuration** clicks while a reload is already in progress are ignored, and the menu item is disabled while reloading.
+  - Triggering **Exit** immediately sets `_isExiting = true` and cancels `_shutdownCts`, interrupting any in-flight reload wait so Exit never blocks behind reload's stop timeout.
+- **Startup with missing or invalid `config.json`**:
+  - The app starts in the tray with tooltip `Narrator - Config error` and writes validation errors to `narrator.log`.
+  - The user can edit `config.json` and select **Reload configuration**, or select **Exit**.
+- **Transactional Reload configuration flow**:
+  1. Acquire `_lifecycleGate` (non-blocking `Wait(0)` so concurrent reloads are ignored) and disable the **Reload configuration** menu item.
+  2. Read and validate `config.json` from `AppContext.BaseDirectory`; if invalid, log all validation errors and keep the existing valid config, hotkey, and engine active (or stay in `Config error` if none was loaded).
+  3. Construct the replacement `AzureSpeechEngine` before mutating any live state so configuration or SDK initialization failures abort cleanly without touching the active hotkey or engine.
+  4. Pause new playback admission on `PlaybackCoordinator` and call `StopAndWaitAsync(reloadStopTimeout, _shutdownCts.Token)` (default `5 seconds`).
+  5. If stopping times out or `_isExiting` is `true`, dispose the unused replacement engine, log the reason, leave the active engine untouched (on timeout), and abort the reload.
+  6. Update hotkey registration whenever `!hotkeyWindow.IsRegistered` or the parsed `HotkeyChord` changed; if registering the new hotkey fails, attempt to restore the previous hotkey (if one was registered) and log the Win32 error code.
+  7. Commit the new configuration and replacement `AzureSpeechEngine` into `PlaybackCoordinator`, then dispose the previous engine (which is guaranteed idle because Step 4 drained it).
+  8. In `finally`, resume playback admission (unless `_isExiting` is `true`), re-enable the **Reload configuration** menu item on the UI thread (unless exiting/disposed), refresh the tray tooltip, and release `_lifecycleGate`.
+- **Bounded Exit flow**:
+  1. Mark `_isExiting = true`, cancel `_shutdownCts`, disable tray menu items, unregister the global hotkey, and pause new playback admission.
+  2. Compute a single total shutdown deadline (default `3 seconds`) covering `_lifecycleGate.WaitAsync(remaining)` plus `PlaybackCoordinator.StopAndWaitAsync(remaining)`.
+  3. If `_lifecycleGate` is acquired and `StopAndWaitAsync` drains within the deadline, dispose the active speech engine cleanly.
+  4. If either the gate acquisition or stop drain times out, log a warning and skip native speech-engine disposal so teardown never races a still-running native SDK call before process exit.
+  5. Mark `_disposed = true`, hide (`Visible = false`) and dispose `NotifyIcon`, dispose `ContextMenuStrip` and icon resources, destroy `GlobalHotkeyWindow`, and call `ExitThread()`.
+
+### 3.3 Global Hotkey (`GlobalHotkeyWindow` and `HotkeyParser`)
+
+- `GlobalHotkeyWindow` derives from `System.Windows.Forms.NativeWindow` and creates a message-only window (`CreateParams.Parent = new IntPtr(-3)`, `HWND_MESSAGE`) on the UI STA thread.
+- Win32 `RegisterHotKey` and `UnregisterHotKey` (`user32.dll`) are invoked via `[LibraryImport("user32.dll", SetLastError = true)]`.
+- `MOD_NOREPEAT` (`0x4000`) is always combined with configured modifiers so holding the hotkey does not fire repeated events.
+- Default binding is `Ctrl+Shift+;` (`MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT`, virtual key `VK_OEM_1 = 0xBA`).
+- `WndProc` handles `WM_HOTKEY` (`0x0312`) for the registered hotkey ID and raises `HotkeyPressed` directly on the UI STA thread.
+- `HotkeyParser.TryParse(string input, out HotkeyChord chord, out string? error)`:
+  - Splits tokens on `+` while supporting a literal trailing `+` key (such as `Ctrl+Shift++`) and named aliases (`Plus`, `OemPlus`).
+  - Modifiers (case-insensitive): `Ctrl`/`Control`, `Shift`, `Alt`, `Win`/`Windows`.
+  - Requires at least one modifier and rejects duplicate modifiers.
+  - Supported keys (case-insensitive): `A`–`Z`, `0`–`9`, `F1`–`F24`, navigation/editing keys (`Space`, `Enter`/`Return`, `Tab`, `Backspace`, `Insert`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, `Up`, `Down`, `Left`, `Right`, `Pause`, `Escape`), and OEM punctuation (`;`/`Semicolon`/`Oem1`, `=`/`Equals`/`Plus`/`OemPlus`, `,`/`Comma`/`OemComma`, `-`/`Minus`/`OemMinus`, `.`/`Period`/`OemPeriod`, `/`/`Slash`/`Oem2`, `` ` ``/`Backtick`/`OemTilde`/`Oem3`, `[`/`OemOpenBrackets`/`Oem4`, `\`/`Backslash`/`Oem5`, `]`/`OemCloseBrackets`/`Oem6`, `'`/`Quote`/`Oem7`).
+  - Rejects empty input, missing key, multiple non-modifier keys, or unknown tokens.
+
+### 3.4 Clipboard Reading (`WinFormsClipboardReader`)
+
+- Executes synchronously on the WinForms UI STA thread only when the coordinator confirms playback is currently `Idle` and not suspended for reload/exit.
+- Retries up to 5 times with a 15 ms delay on `ExternalException` to tolerate brief clipboard locks held by other Windows processes.
+- Checks `Clipboard.ContainsText(TextDataFormat.UnicodeText)` (falling back to `TextDataFormat.Text`) and reads with `Clipboard.GetText(...)`.
+- Returns `null` if the clipboard contains no text (empty, images, files, custom formats), is whitespace-only, or cannot be opened after retries.
+- Never modifies clipboard contents.
+
+### 3.5 Playback State Machine and Concurrency (`PlaybackCoordinator`)
+
+`PlaybackCoordinator` lives in `Narrator.Core` and manages the playback lifecycle across four explicit states: `Idle`, `Preparing`, `Speaking`, and `Stopping`.
+
+```text
+           hotkey (clipboard has text)
+  ┌──────┐ ──────────────────────────► ┌───────────┐
+  │ Idle │ ◄────────────────────────── │ Preparing │ (background rules/sanitize/chunk)
+  └──▲───┘    empty after processing   └─────┬─────┘
+     │                                       │ chunks ready (atomic check: not cancelled)
+     │ all synthesis & stop                  ▼
+     │ tasks finished                  ┌──────────┐
+     │                                 │ Speaking │ (sequential chunk synthesis)
+     │                                 └─────┬────┘
+     │                                       │ hotkey / reload / exit
+     │                                       ▼
+     │                                 ┌──────────┐
+     └─────────────────────────────────┤ Stopping │ (cancels CTS + awaits StopAsync
+                                       └──────────┘  and active session task)
+```
+
+#### Atomic Admission, Background Processing, and Coalesced Stopping
+
+- All state transitions are guarded by `object _gate`, and `StateChanged` events are always raised **outside** `_gate` to avoid deadlocks or lock-ordering inversions.
+- **Hotkey pressed while `Idle` (and admission not paused)**:
+  1. Read raw clipboard text on the UI thread via `IClipboardReader.TryReadText()`.
+  2. If `string.IsNullOrWhiteSpace(rawText)`, remain `Idle` and return immediately (silent no-op).
+  3. Snapshot the active `AppConfig` and `ISpeechEngine`, create a session `CancellationTokenSource`, transition state to `Preparing`, increment `_generation`, and launch a background `Task` (`_activeSessionTask`).
+  4. On the background thread, run Stage 1 (`TextProcessingPipeline`), Stage 2 (`UnicodeSanitizer` + final non-whitespace check), and Stage 3 (`TextChunker` + `SsmlBuilder`), honoring the session's `CancellationToken`.
+  5. If the sanitized text is empty/whitespace-only, exit cleanly without touching `ISpeechEngine`.
+  6. Transition `Preparing -> Speaking` under `_gate` only if the session is still active and not cancelled; if already cancelled, skip synthesis completely.
+  7. For each SSML chunk, call `await engine.SpeakSsmlAsync(chunkSsml, ct)`:
+     - On `SpeechSynthesisOutcome.Completed`: proceed to the next chunk.
+     - On `SpeechSynthesisOutcome.CanceledByUser`: break immediately.
+     - On `SpeechSynthesisOutcome.Failed`: log and break immediately so remaining chunks do not make redundant failing requests to Azure.
+  8. Wrap the entire background session body (preprocessing, chunking, SSML building, and synthesis loop) in `try/catch`: treat `OperationCanceledException` when `ct.IsCancellationRequested` as normal cancellation, and log any unexpected exception while aborting remaining chunks cleanly so no background task exception goes unobserved.
+- **Hotkey pressed while `Preparing` or `Speaking`**:
+  1. Under `_gate`, transition state to `Stopping`, detach/cancel the session's `CancellationTokenSource`, and start (or coalesce with) an in-flight `_stopTask` that invokes `engine.StopAsync()`.
+  2. Do not start a new utterance on this keypress.
+- **Hotkey pressed while `Stopping`**:
+  - Ignore the keypress until the session finishes transitioning back to `Idle`.
+- **Returning to `Idle` cleanly**:
+  - The session's `finally` block awaits any coalesced `_stopTask` (catching and logging exceptions from `StopAsync` so no task exception goes unobserved), clears `_activeCts` before disposing the `CancellationTokenSource`, and only then transitions `_state` back to `Idle` under `_gate` and raises `StateChanged(PlaybackState.Idle)`.
+  - This guarantees that a subsequent utterance can never start while an earlier `SpeakSsmlAsync` or `StopSpeakingAsync` is still in flight.
+- **Lifecycle suspension (`PauseAdmission` / `StopAndWaitAsync`)**:
+  - Sets `_admissionPaused = true` under `_gate`, initiates the same coalesced stop if a session is active, and awaits `_activeSessionTask` (which itself drains `_stopTask`) up to the caller's timeout and optional shutdown `CancellationToken`.
+  - Returns `true` only when `_activeSessionTask` has actually completed; returns `false` on timeout or cancellation so callers know an engine call may still be in flight.
+
+### 3.6 Azure Speech Engine (`AzureSpeechEngine`)
+
+- Wraps `Microsoft.CognitiveServices.Speech.SpeechSynthesizer` with `SpeechConfig.FromSubscription(key, region)` and `AudioConfig.FromDefaultSpeakerOutput()`.
+- **Serialized start-versus-stop ordering**:
+  - Uses a lightweight lock (`_sync`) guarding `_synthesizer`, `_audioConfig`, `_disposed`, `_activeGeneration`, `_speakStarted`, `_stopRequested`, `_inFlightStopTask`, and `_synthesizerNeedsReset`, without ever holding `_sync` across `await`.
+  - When `SpeakSsmlAsync(string ssml, CancellationToken ct)` enters:
+    1. Under `_sync`, verifies `!_disposed` and `!ct.IsCancellationRequested`, disposes and replaces `_synthesizer` if `_synthesizerNeedsReset` is `true`, creates or reuses `_synthesizer`, increments `_activeGeneration`, and sets `_speakStarted = false` and `_stopRequested = false`.
+    2. Registers `using var registration = ct.Register(() => RequestStop(generation))`.
+    3. Re-acquires `_sync` and atomically checks `ct.IsCancellationRequested || _stopRequested || _disposed`: if cancelled, returns `SpeechSynthesisOutcome.CanceledByUser` without invoking the SDK; otherwise initiates `speakTask = synthesizer.SpeakSsmlAsync(ssml)` and sets `_speakStarted = true` before releasing `_sync`.
+    4. Because `RequestStop(generation)` acquires `_sync`, sets `_stopRequested = true`, and invokes `synthesizer.StopSpeakingAsync()` (coalesced into `_inFlightStopTask` for that generation) **only** when `_speakStarted` is `true`, a stop can never run before `SpeakSsmlAsync` is started and can never miss an already-started synthesis call.
+    5. Awaits `speakTask` with `using var result = await speakTask.ConfigureAwait(false)` so every `SpeechSynthesisResult` is deterministically disposed, and `using` on `CancellationTokenRegistration` unregisters the callback before returning.
+    6. Before returning from `SpeakSsmlAsync`, awaits any `_inFlightStopTask` created for that generation (observing and logging any stop exception) and resets `_speakStarted = false`.
+  - **Result and exception handling**:
+    - `ResultReason.SynthesizingAudioCompleted` -> returns `SpeechSynthesisOutcome.Completed`.
+    - `ResultReason.Canceled`:
+      - If `ct.IsCancellationRequested` or `_stopRequested` -> returns `SpeechSynthesisOutcome.CanceledByUser`.
+      - Otherwise reads `SpeechSynthesisCancellationDetails.FromResult(result)`, logs `Reason`, `ErrorCode`, and `ErrorDetails`, marks `_synthesizerNeedsReset = true`, and returns `SpeechSynthesisOutcome.Failed`.
+    - Unexpected exceptions thrown by SDK creation or `SpeakSsmlAsync` are caught, logged, mark `_synthesizerNeedsReset = true`, and return `SpeechSynthesisOutcome.Failed` (unless `ct.IsCancellationRequested`, in which case `CanceledByUser` is returned).
+  - **Faulted synthesizer cleanup**:
+    - Once `SpeakSsmlAsync` finishes draining any `_inFlightStopTask`, if `_synthesizerNeedsReset` is `true`, it disposes the faulted `_synthesizer` and `_audioConfig` immediately under `_sync` rather than leaking them until the next utterance.
+  - **Separated stop and disposal**:
+    - `StopAsync()` triggers `RequestStop` for the active generation (if `_speakStarted` is `true`) and awaits `_inFlightStopTask` so callers can drain stopping asynchronously.
+    - `Dispose()` never initiates a new fire-and-forget `StopSpeakingAsync()`; it marks `_disposed = true` and disposes `_synthesizer` and `_audioConfig` directly.
+    - Callers (`NarratorApplicationContext`) must only invoke `Dispose()` after `PlaybackCoordinator.StopAndWaitAsync` returns `true`; on an exit timeout where drainage did not finish, disposal is intentionally skipped so process exit cannot trigger native use-after-free crashes.
+
+## 4. Configuration Schema and Validation
+
+### 4.1 File Location and Credential Safety
+
+- Runtime configuration path: `Path.Combine(AppContext.BaseDirectory, "config.json")`.
+- Template file: `src/Narrator.App/config.example.json` (copied to the build output directory with placeholder key `YOUR_AZURE_SPEECH_KEY`).
+- `.gitignore` excludes `config.json`, `narrator.log*`, `bin/`, and `obj/` so credentials and local logs are never committed.
+
+### 4.2 Example Configuration (`config.example.json`)
+
+```json
+{
+  "azureSpeech": {
+    "key": "YOUR_AZURE_SPEECH_KEY",
+    "region": "southeastasia",
+    "voiceName": "zh-CN-XiaoxiaoMultilingualNeural"
+  },
+  "hotkey": "Ctrl+Shift+;",
+  "ssml": {
+    "lang": "zh-CN",
+    "rate": "1.0",
+    "pitch": "default",
+    "cjkLatinBreakMs": 80,
+    "maxChunkLength": 2000
+  },
+  "textProcessing": {
+    "rules": [
+      {
+        "name": "Strip fenced code blocks",
+        "pattern": "(?m)^```[^\\n]*\\n[\\s\\S]*?^```[ \\t]*$",
+        "replacement": " ",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Markdown images to alt text",
+        "pattern": "(?<!\\\\)!\\[([^\\]]*)\\]\\((?:[^()\\s]|\\([^()\\s]*\\))*\\)",
+        "replacement": "$1",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Markdown inline links to text",
+        "pattern": "(?<!\\\\)\\[([^\\]]+)\\]\\((?:[^()\\s]|\\([^()\\s]*\\))*\\)",
+        "replacement": "$1",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip inline code backticks",
+        "pattern": "(?<!\\\\)`([^`\\n]+)`",
+        "replacement": "$1",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip Markdown heading markers",
+        "pattern": "(?m)^[ \\t]{0,3}#{1,6}[ \\t]+",
+        "replacement": "",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip Markdown bold-italic asterisks",
+        "pattern": "(?<![*\\\\])\\*\\*\\*(?=\\S)([^\\n*]+?)(?<=\\S)(?<!\\\\)\\*\\*\\*(?!\\*)",
+        "replacement": "$1",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip Markdown bold markers",
+        "pattern": "(?<![*\\\\])\\*\\*(?=\\S)([^\\n]+?)(?<=\\S)(?<!\\\\)\\*\\*(?!\\*)|(?<![\\w_\\\\])__(?=\\S)([^\\n]+?)(?<=\\S)(?<!\\\\)__(?![\\w_])",
+        "replacement": "$1$2",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip Markdown strikethrough markers",
+        "pattern": "(?<!\\\\)~~(?=\\S)([^\\n]+?)(?<=\\S)(?<!\\\\)~~",
+        "replacement": "$1",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip Markdown italic markers",
+        "pattern": "(?<![*\\\\])\\*(?=\\S)([^\\n*]+?)(?<=\\S)(?<!\\\\)\\*(?!\\*)|(?<![\\w_\\\\])_(?=\\S)([^\\n_]+?)(?<=\\S)(?<!\\\\)_(?![\\w_])",
+        "replacement": "$1$2",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Pronounce SAPI",
+        "pattern": "\\bSAPI\\b",
+        "replacement": "S A P I",
+        "isRegex": true,
+        "ignoreCase": true,
+        "enabled": true
+      }
+    ]
+  }
+}
+```
+
+#### Supported Default Markdown Subset
+
+- Fenced code blocks delimited by triple backticks at line start are replaced with whitespace so long code listings are skipped.
+- Inline links `[text](url)` and images `![alt](url)` support empty targets (`[text]()`) and one level of balanced parentheses in URLs (`[text](https://example.com/a_(b))`).
+- Nested multi-level parentheses, reference-style links, and double-backslash edge cases are outside the default regex subset and are preserved rather than corrupted.
+- Emphasis rules strip `***bold italic***`, `**bold**`, `__bold__`, `~~strikethrough~~`, `*italic*`, and `_italic_` while preserving word-internal underscores (such as `snake_case_name`) and single-backslash-escaped delimiters (such as `\*literal\*`).
+
+### 4.3 Defaults and Validation Rules
+
+Deserialization uses `System.Text.Json` with `PropertyNameCaseInsensitive = true`, `ReadCommentHandling = JsonCommentHandling.Skip`, and `AllowTrailingCommas = true`.
+
+| Field | Required | Default | Validation |
+|---|---|---|---|
+| `azureSpeech.key` | Yes | — | Non-empty, non-whitespace string; rejected if equal to `"YOUR_AZURE_SPEECH_KEY"`. |
+| `azureSpeech.region` | Yes | — | Non-empty ASCII alphanumeric/hyphen Azure region identifier (`^[a-zA-Z0-9-]+$`). |
+| `azureSpeech.voiceName` | No | `"zh-CN-XiaoxiaoMultilingualNeural"` | Non-empty, max length 256, no whitespace, no XML-invalid control characters, and no unpaired UTF-16 surrogates (allows Azure voice names containing `:`, e.g., `en-US-Ava:DragonHDLatestNeural`; XML attribute serialization provides escaping). |
+| `hotkey` | No | `"Ctrl+Shift+;"` | Must parse via `HotkeyParser`. |
+| `ssml.lang` | No | First two `-`-separated tokens of `voiceName` (e.g., `zh-CN`), fallback `"zh-CN"` | Valid BCP-47-like language tag (`^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$`), max length 64. |
+| `ssml.rate` | No | `"1.0"` | Azure-supported `<prosody rate>`: named (`default`, `x-slow`, `slow`, `medium`, `fast`, `x-fast`), relative percentage in `[-50%, +100%]` (per Azure's contract, `+` is optional so `"50%"` means `+50%` / 1.5x and `"100%"` means `+100%` / 2.0x), or positive decimal multiplier in `[0.5, 2.0]`. |
+| `ssml.pitch` | No | `"default"` | Azure-supported `<prosody pitch>`: named (`default`, `x-low`, `low`, `medium`, `high`, `x-high`), relative percentage in `[-50%, +50%]`, or signed Hz/semitone offset (`^[+-]\d+(\.\d+)?(Hz\|st)$`). |
+| `ssml.cjkLatinBreakMs` | No | `0` | Integer in `[0, 2000]`. |
+| `ssml.maxChunkLength` | No | `2000` | Integer in `[200, 10000]`. |
+| `textProcessing.rules` | No | `[]` | Each enabled rule requires non-empty `pattern`; when `isRegex` is `true`, pattern must compile with a 200 ms match timeout; `replacement` defaults to `""`, `isRegex` to `false`, `ignoreCase` to `false`, `enabled` to `true`. |
+
+In addition to per-field checks, `ConfigLoader` verifies that the empty SSML envelope produced for the configured `voiceName`, `lang`, `rate`, and `pitch` fits well within the 48,000-byte SSML chunk budget (specifically `<= 4,096` bytes).
+
+## 5. Text Processing and SSML Pipeline
+
+The pipeline strictly separates plain-text rules, Unicode/XML sanitization, SSML-budget-aware chunking, and XML element serialization so user rules can never break SSML well-formedness.
+
+### Stage 1: Ordered Plain-Text Rules (`TextProcessingPipeline`)
+
+1. Normalize line endings (`\r\n` and `\r` -> `\n`).
+2. Apply enabled `textProcessing.rules` in declared order:
+   - `isRegex == true`: run the precompiled `Regex` (`RegexOptions.CultureInvariant`, optional `RegexOptions.IgnoreCase`, 200 ms match timeout); if `RegexMatchTimeoutException` occurs, log the rule name/index and skip that rule.
+   - `isRegex == false`: run `string.Replace` with `Ordinal` or `OrdinalIgnoreCase`.
+3. Normalize whitespace: collapse runs of horizontal whitespace (`[ \t]+`) to a single space, trim trailing spaces per line, collapse 3+ consecutive newlines to `\n\n`, and trim leading/trailing whitespace.
+
+### Stage 2: Unicode/XML Sanitization and Final No-Op Check (`UnicodeSanitizer`)
+
+1. Iterate the string by UTF-16 code units while validating surrogate pairs:
+   - Preserve valid surrogate pairs (`char.IsHighSurrogate` followed by `char.IsLowSurrogate`) whose Unicode scalar value is valid in XML 1.0 (`<= 0x10FFFF`).
+   - Drop unpaired high or low surrogates so `XDocument`/`XElement` serialization can never fail with an invalid surrogate exception.
+   - Drop XML 1.0 illegal BMP characters (`< 0x20` except `\t`, `\n`, `\r`, plus `0xFFFE` and `0xFFFF`).
+2. Re-trim and check `string.IsNullOrWhiteSpace(sanitized)`: if empty (for example, clipboard contained only `\u0001` or unpaired surrogates), return `null` so `PlaybackCoordinator` performs a silent no-op with zero Azure requests.
+
+### Stage 3: SSML-Budget-Aware Chunking (`TextChunker`) and SSML Generation (`SsmlBuilder`)
+
+Azure AI Speech enforces a **64 KB WebSocket SSML payload limit** and a **10-minute audio duration limit** per synthesis request.
+Chunking enforces three budgets per chunk to stay well below payload limits and heuristically limit per-chunk audio duration:
+
+- **Character budget**: `ssml.maxChunkLength` (default `2000`, max `10000`).
+- **Serialized SSML UTF-8 byte budget**: `48,000` bytes (strictly enforced ceiling below Azure's 64 KB frame limit, accounting for the SSML envelope, XML entity expansion, and `<break time="...ms"/>` elements).
+- **Rate-aware estimated duration budget (heuristic)**: `360,000` ms (6 minutes) computed as `(estimatedBaseSpeechMs / effectiveRateMultiplier) + insertedBreakMs`, where `estimatedBaseSpeechMs` conservatively allocates 300 ms per CJK character and 100 ms per other non-whitespace character, and `effectiveRateMultiplier` maps named/percentage/decimal `ssml.rate` values (`x-slow = 0.5`, `slow = 0.75`, `medium/default = 1.0`, `fast = 1.25`, `x-fast = 1.5`).
+  Because real voice pacing varies by language and prosody, this duration budget is a conservative heuristic rather than an absolute guarantee; if Azure still cancels a chunk for service duration limits, `AzureSpeechEngine` logs the cancellation details and `PlaybackCoordinator` terminates the session cleanly.
+
+Splitting algorithm:
+
+1. Start with a candidate window up to `maxChunkLength` characters.
+2. Select a preferred split boundary searching backward from the window end (preferring boundaries in the upper half of the window when available):
+   - Paragraph break (`\n\n`)
+   - Single newline (`\n`)
+   - Sentence-ending punctuation (ASCII `.`, `!`, `?` and CJK full-width `U+3002`, `U+FF01`, `U+FF1F`, followed by whitespace or end for ASCII punctuation)
+   - Whitespace boundary
+   - Hard boundary (never splitting between a valid UTF-16 surrogate pair)
+3. Build SSML for the candidate chunk and check its UTF-8 byte count and estimated duration; if either budget is exceeded, shrink the candidate window using binary search and the same boundary preference until within budget.
+4. If even a single Unicode scalar value exceeds the SSML byte budget (for example, due to an invalidly constructed caller config bypassing `ConfigLoader`), throw `InvalidOperationException` immediately rather than looping infinitely.
+
+`SsmlBuilder` constructs the W3C SSML 1.0 document using `System.Xml.Linq.XElement` and `XText`:
+
+```xml
+<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="zh-CN">
+  <voice name="zh-CN-XiaoxiaoMultilingualNeural">
+    <prosody rate="+10%">Hello<break time="80ms" />&#x4E16;&#x754C;</prosody>
+  </voice>
+</speak>
+```
+
+*(Note: at runtime `XElement` emits actual UTF-8 CJK characters; numeric character references are shown in this English design document only for readability.)*
+
+- **CJK/Latin boundary breaks**: when `cjkLatinBreakMs > 0`, insert `<break time="{ms}ms"/>` between CJK Unified Ideographs (`U+4E00`–`U+9FFF`, `U+3400`–`U+4DBF`, or CJK Extension B+ surrogate pairs in `U+20000`–`U+2FA1F`) and ASCII alphanumeric characters (`[A-Za-z0-9]`) in both directions, whether directly adjacent or separated only by horizontal spaces/tabs.
+- Because breaks are emitted as `XElement` nodes between `XText` nodes, XML escaping (`&`, `<`, `>`, quotes) is always exact and `<break>` elements can never corrupt XML entities.
+- `<prosody>` is omitted when both `rate` (normalized Azure default equivalents `"default"`, `"1"`, `"1.0"`, `"0%"`, `"+0%"`, `"-0%"`) and `pitch` (normalized equivalents `"default"`, `"0%"`, `"+0%"`, `"-0%"`, `"+0Hz"`, `"-0Hz"`, `"+0st"`, `"-0st"`) are default; otherwise only non-default attributes are emitted.
+
+## 6. Error Handling and Diagnostics
+
+- Normal operation produces no modal dialogs or toast/balloon popups.
+- `FileAppLogger` writes timestamped UTF-8 lines (`[yyyy-MM-dd HH:mm:ss.fff] [LEVEL] message`) to `narrator.log` in `AppContext.BaseDirectory`, rotates to `narrator.log.1` when size exceeds 1 MB, synchronizes writes with a lock, swallows file I/O exceptions, and never logs `azureSpeech.key`.
+- Failure handling summary:
+  - Missing or invalid `config.json` at startup -> stay running in tray with `Narrator - Config error` tooltip and logged validation details.
+  - Invalid `config.json` on reload -> keep previous valid config active, log errors.
+  - Reload stop timeout or replacement engine construction failure -> abort reload, keep existing engine and hotkey consistent, resume admission, log warning/error.
+  - Hotkey registration failure -> log Win32 error code and chord string, restore previous hotkey on reload when possible, show `Narrator - Hotkey error` tooltip if no hotkey is registered.
+  - Azure synthesis error or thrown exception -> log `CancellationReason`/`ErrorCode`/`ErrorDetails` or exception details, abort remaining chunks for the current session, dispose faulted synthesizer once drained, and return to `Idle`.
+  - Regex timeout -> log rule name/index and skip the timed-out rule without freezing the UI thread.
+  - Unhandled exceptions in `async void` tray or hotkey handlers -> caught at the handler boundary, logged, and never allowed to crash the WinForms message loop.
+
+## 7. Testing and Verification Plan
+
+### Unit Tests (`Narrator.Core.Tests`)
+
+1. **`ConfigLoaderTests`**:
+   - Full valid config, `config.example.json` (with test key substituted), minimal config defaults, JSON comments and trailing commas.
+   - Azure voice names with colons (e.g., `en-US-Ava:DragonHDLatestNeural`) and rejection of XML-invalid characters or overly long voice names.
+   - Validation of Azure `rate` semantics: accepts `"-50%"`, `"0%"`, `"50%"`, `"+100%"`, `"0.5"`, `"2.0"`; rejects `"-51%"`, `"101%"`, `"+150%"`, `"0.4"`, `"2.1"`.
+   - Validation failures: missing/placeholder key, invalid region, invalid hotkey, invalid regex, invalid `pitch`, out-of-range `cjkLatinBreakMs`/`maxChunkLength`.
+2. **`HotkeyParserTests`**:
+   - Default `Ctrl+Shift+;`, modifier aliases, case insensitivity, OEM punctuation including literal `+`, function keys, alphanumeric keys.
+   - Rejections: empty string, no modifier, duplicate modifier, unknown key, multiple keys.
+3. **`TextProcessingPipelineTests`**:
+   - Ordered regex and literal rules, `ignoreCase`, `enabled: false`, regex timeout recovery.
+   - Default Markdown rules: inline links including balanced parentheses `[x](https://example.com/a_(b))` and empty targets `[x]()`, images, fenced code blocks, inline code, headings, `***bold italic***`, `**bold**`, `*italic*`, `_italic_`, preservation of `snake_case_name` and escaped `\*literal\*`, and `SAPI` -> `S A P I`.
+   - Whitespace normalization and silent no-op (`null`) for empty, whitespace-only, or emptied-after-rules inputs.
+4. **`UnicodeSanitizerTests`**:
+   - Strips XML 1.0 illegal control characters (`\u0001`, `\u0000`, `\uFFFE`) and unpaired high/low surrogates while preserving valid surrogate pairs (emoji, CJK Extension B) and `\t`/`\n`/`\r`.
+   - Control-only input (`"\u0001\u0002"`) sanitizes to empty and triggers silent no-op.
+5. **`TextChunkerTests`**:
+   - Boundary priority (paragraph -> newline -> sentence including CJK `U+3002`/`U+FF01`/`U+FF1F` -> whitespace -> hard split) and surrogate-pair safety.
+   - Enforces the 48 KB serialized SSML UTF-8 byte budget on dense CJK/Latin alternating input (using `\u4E2D` escapes) with breaks enabled.
+   - Enforces the rate-aware estimated duration budget at `0.5` speed and high `cjkLatinBreakMs`, and throws `InvalidOperationException` if even a single scalar exceeds the byte budget.
+6. **`SsmlBuilderTests`**:
+   - Strict XML well-formedness via `XDocument.Parse`, XML escaping (`<`, `>`, `&`, quotes), voice names containing `:`.
+   - `<prosody>` emitted with only non-default `rate`/`pitch` (including emitting `rate="100%"` as non-default 2.0x speed) and omitted for true default equivalents (`"1.0"`, `"1"`, `"0%"`, `"+0%"`, `"-0%"`, `"default"`).
+   - CJK/Latin `<break time="...ms"/>` insertion in both directions (adjacent and space-separated, using `\u4E2D\u6587` escapes), disabled when `0`, safe with XML entities (`\u4E2D\u6587&English`).
+7. **`PlaybackCoordinatorTests`**:
+   - Empty, whitespace, control-only (`\u0001`), and emptied-after-rules clipboard inputs -> zero `ISpeechEngine` calls, remains `Idle`.
+   - Valid text -> transitions `Idle -> Preparing -> Speaking -> Idle` and dispatches expected SSML.
+   - Hotkey during `Preparing` (cancellation before SDK invocation) -> never calls `SpeakSsmlAsync`, returns cleanly to `Idle`.
+   - Deterministic start-versus-stop interleaving test verifying cancellation right before SDK start cannot leave a running synthesis behind.
+   - Hotkey during `Speaking` -> cancels token, calls `StopAsync()`, stays in `Stopping` until both synthesis and stop finish, then transitions to `Idle` without starting a new utterance.
+   - Hotkey during `Stopping` -> ignored.
+   - Engine `Failed` outcome or thrown exception on chunk 1 -> terminates chunk loop immediately without calling chunk 2, returns to `Idle`.
+   - `StopAndWaitAsync` returns `true` after draining stop + session, and returns `false` on timeout or shutdown cancellation.
+
+### Build, Windows Integration, and Manual Verification
+
+- `dotnet build Narrator.sln` succeeds with zero warnings and zero errors.
+- `dotnet test Narrator.sln` passes all unit tests and automated Windows integration tests:
+  - `GlobalHotkeyWindow` real Win32 `RegisterHotKey`/`UnregisterHotKey` registration, duplicate conflict detection, and recovery on Windows.
+  - `TrayIconFactory` icon generation and clean disposal without handle leaks.
+  - `AzureSpeechEngine` cancellation-before-start, disposal safety, and invalid-credentials/failure cleanup (without requiring live subscription secrets).
+- Manual end-to-end verification checklist (when running with a valid `config.json` and Windows audio output):
+  - Tray-only startup with no main window and single-instance exit on second launch.
+  - Pressing hotkey with empty clipboard, whitespace clipboard, image clipboard, and code-block-only clipboard produces complete silence and no Azure call.
+  - Pressing hotkey with mixed Markdown/English/CJK clipboard speaks cleanly and pressing hotkey mid-utterance interrupts audio immediately.
+  - Editing `config.json` and clicking **Reload configuration** applies new voice/rate/rules/hotkey live; clicking **Exit** terminates cleanly without leaving a ghost tray icon.
+- `git status` confirms `config.json`, `narrator.log*`, `bin/`, and `obj/` are ignored by `.gitignore`.
