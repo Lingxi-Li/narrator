@@ -121,6 +121,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
         _activeConfig = result.Config;
         _activeEngine = engine;
         _coordinator.Configure(_activeConfig, _activeEngine);
+        _activeEngine.Preconnect();
 
         if (!_hotkeyWindow.Register(_activeConfig.Hotkey, out int win32Error))
         {
@@ -267,6 +268,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
             replacementEngine = null; // Ownership transferred.
 
             _coordinator.Configure(_activeConfig, _activeEngine);
+            _activeEngine.Preconnect();
 
             if (previousEngine is not null)
             {

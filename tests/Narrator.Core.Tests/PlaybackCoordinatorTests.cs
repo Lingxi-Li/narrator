@@ -337,6 +337,10 @@ public sealed class PlaybackCoordinatorTests
         public List<string> ReceivedSsml { get; } = [];
         public int StopCalls => Volatile.Read(ref _stopCalls);
 
+        public void Preconnect()
+        {
+        }
+
         public Task<SpeechSynthesisOutcome> SpeakSsmlAsync(string ssml, CancellationToken cancellationToken)
         {
             lock (ReceivedSsml)

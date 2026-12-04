@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.CognitiveServices.Speech;
 using Microsoft.CognitiveServices.Speech.Audio;
 using Narrator.Core.Config;
@@ -13,6 +14,10 @@ internal readonly record struct SynthesizerCallResult(
 
 internal interface ISpeechSynthesizerAdapter : IDisposable
 {
+    event Action? Connected;
+    event Action? Disconnected;
+
+    void OpenConnection();
     Task<SynthesizerCallResult> SpeakSsmlAsync(string ssml);
     Task StopSpeakingAsync();
 }
@@ -21,7 +26,9 @@ internal sealed class AzureSpeechSynthesizerAdapter : ISpeechSynthesizerAdapter
 {
     private readonly AudioConfig _audioConfig;
     private readonly SpeechSynthesizer _synthesizer;
-    private bool _disposed;
+    private readonly Connection _connection;
+    private readonly object _lifecycleLock = new();
+    private volatile bool _disposed;
 
     public AzureSpeechSynthesizerAdapter(SpeechConfig speechConfig)
     {
@@ -29,11 +36,38 @@ internal sealed class AzureSpeechSynthesizerAdapter : ISpeechSynthesizerAdapter
         try
         {
             _synthesizer = new SpeechSynthesizer(speechConfig, _audioConfig);
+            try
+            {
+                _connection = Connection.FromSpeechSynthesizer(_synthesizer);
+                _connection.Connected += OnConnectionConnected;
+                _connection.Disconnected += OnConnectionDisconnected;
+            }
+            catch
+            {
+                _synthesizer.Dispose();
+                throw;
+            }
         }
         catch
         {
             _audioConfig.Dispose();
             throw;
+        }
+    }
+
+    public event Action? Connected;
+    public event Action? Disconnected;
+
+    public void OpenConnection()
+    {
+        lock (_lifecycleLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _connection.Open(forContinuousRecognition: true);
         }
     }
 
@@ -65,57 +99,170 @@ internal sealed class AzureSpeechSynthesizerAdapter : ISpeechSynthesizerAdapter
 
     public void Dispose()
     {
-        if (_disposed)
+        lock (_lifecycleLock)
         {
-            return;
-        }
+            if (_disposed)
+            {
+                return;
+            }
 
-        _disposed = true;
-        _synthesizer.Dispose();
-        _audioConfig.Dispose();
+            _disposed = true;
+            _connection.Connected -= OnConnectionConnected;
+            _connection.Disconnected -= OnConnectionDisconnected;
+            _connection.Dispose();
+            _synthesizer.Dispose();
+            _audioConfig.Dispose();
+        }
+    }
+
+    private void OnConnectionConnected(object? sender, ConnectionEventArgs e)
+    {
+        if (!_disposed)
+        {
+            Connected?.Invoke();
+        }
+    }
+
+    private void OnConnectionDisconnected(object? sender, ConnectionEventArgs e)
+    {
+        if (!_disposed)
+        {
+            Disconnected?.Invoke();
+        }
     }
 }
 
 public sealed class AzureSpeechEngine : ISpeechEngine
 {
+    private static readonly TimeSpan DefaultPreconnectJoinTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan DefaultIdleReconnectBaseDelay = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan DefaultStableConnectionThreshold = TimeSpan.FromSeconds(15);
+    private const int DefaultMaxConsecutiveRapidDisconnects = 3;
+    private const int DefaultMaxIdleReconnectsWithoutSpeech = 12;
+
     private readonly Func<ISpeechSynthesizerAdapter> _synthesizerFactory;
     private readonly IAppLogger _logger;
     private readonly Action? _beforeStartHook;
+    private readonly Action? _beforeOpenConnectionHook;
+    private readonly TimeSpan _preconnectJoinTimeout;
+    private readonly TimeSpan _idleReconnectBaseDelay;
+    private readonly TimeSpan _stableConnectionThreshold;
+    private readonly int _maxConsecutiveRapidDisconnects;
+    private readonly int _maxIdleReconnectsWithoutSpeech;
+    private readonly object _sdkStartLock = new();
     private readonly object _sync = new();
+    private readonly CancellationTokenSource _disposeCts = new();
 
     private ISpeechSynthesizerAdapter? _synthesizer;
+    private Action? _connectedHandler;
+    private Action? _disconnectedHandler;
+    private Task<ISpeechSynthesizerAdapter?>? _createSynthesizerTask;
+    private ConnectionState _connectionState = ConnectionState.Disconnected;
+    private bool _hasConnectedBefore;
+    private long _connectingStartedTimestamp;
+    private long _lastConnectedTimestamp;
+    private TaskCompletionSource? _connectingTcs;
+    private CancellationTokenSource? _reconnectDelayCts;
+    private int _consecutiveRapidDisconnects;
+    private int _consecutiveFailedPreconnects;
+    private int _idleReconnectsWithoutSpeech;
     private bool _disposed;
     private bool _synthesizerNeedsReset;
+    private bool _inSpeakCall;
+    private bool _stopDispatchedInGeneration;
+    private bool _disconnectedDuringSpeak;
     private long _activeGeneration;
     private bool _speakStarted;
     private bool _stopRequested;
+    private TaskCompletionSource? _generationStopSignal;
     private Task? _inFlightStopTask;
 
     public AzureSpeechEngine(AzureSpeechConfig config, IAppLogger logger)
+        : this(
+            CreateFactory(config),
+            logger,
+            beforeStartHook: null,
+            beforeOpenConnectionHook: null,
+            DefaultPreconnectJoinTimeout,
+            DefaultIdleReconnectBaseDelay,
+            DefaultStableConnectionThreshold,
+            DefaultMaxConsecutiveRapidDisconnects,
+            DefaultMaxIdleReconnectsWithoutSpeech)
     {
-        ArgumentNullException.ThrowIfNull(config);
-        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
-
-        // Eagerly validate SDK configuration creation so reload fails cleanly before mutating live state.
-        SpeechConfig speechConfig = SpeechConfig.FromSubscription(config.Key, config.Region);
-        _synthesizerFactory = () => new AzureSpeechSynthesizerAdapter(speechConfig);
     }
 
     internal AzureSpeechEngine(
         Func<ISpeechSynthesizerAdapter> synthesizerFactory,
         IAppLogger logger,
-        Action? beforeStartHook = null)
+        Action? beforeStartHook = null,
+        Action? beforeOpenConnectionHook = null,
+        TimeSpan? preconnectJoinTimeout = null,
+        TimeSpan? idleReconnectBaseDelay = null,
+        TimeSpan? stableConnectionThreshold = null,
+        int maxConsecutiveRapidDisconnects = DefaultMaxConsecutiveRapidDisconnects,
+        int maxIdleReconnectsWithoutSpeech = DefaultMaxIdleReconnectsWithoutSpeech)
     {
         _synthesizerFactory = synthesizerFactory ?? throw new ArgumentNullException(nameof(synthesizerFactory));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _beforeStartHook = beforeStartHook;
+        _beforeOpenConnectionHook = beforeOpenConnectionHook;
+        _preconnectJoinTimeout = preconnectJoinTimeout ?? DefaultPreconnectJoinTimeout;
+        _idleReconnectBaseDelay = idleReconnectBaseDelay ?? DefaultIdleReconnectBaseDelay;
+        _stableConnectionThreshold = stableConnectionThreshold ?? DefaultStableConnectionThreshold;
+        _maxConsecutiveRapidDisconnects = maxConsecutiveRapidDisconnects;
+        _maxIdleReconnectsWithoutSpeech = maxIdleReconnectsWithoutSpeech;
+    }
+
+    public void Preconnect()
+    {
+        CancellationTokenSource? previousDelayCts = null;
+        TaskCompletionSource? staleConnectingTcs = null;
+
+        lock (_sync)
+        {
+            if (_disposed || _inSpeakCall)
+            {
+                return;
+            }
+
+            _consecutiveRapidDisconnects = 0;
+            _consecutiveFailedPreconnects = 0;
+            _idleReconnectsWithoutSpeech = 0;
+
+            if (_connectionState == ConnectionState.Connected)
+            {
+                return;
+            }
+
+            if (_connectionState == ConnectionState.Connecting
+                && Stopwatch.GetElapsedTime(_connectingStartedTimestamp) < _preconnectJoinTimeout)
+            {
+                return;
+            }
+
+            if (_connectionState == ConnectionState.Connecting)
+            {
+                // Previous pre-connect attempt went stale without firing Connected; allow a fresh attempt.
+                _connectionState = ConnectionState.Disconnected;
+                staleConnectingTcs = _connectingTcs;
+                _connectingTcs = null;
+            }
+
+            previousDelayCts = SchedulePreconnectLocked(TimeSpan.Zero, isIdleReconnect: false);
+        }
+
+        staleConnectingTcs?.TrySetResult();
+        CancelDelayCts(previousDelayCts);
     }
 
     public async Task<SpeechSynthesisOutcome> SpeakSsmlAsync(string ssml, CancellationToken cancellationToken)
     {
         ISpeechSynthesizerAdapter? adapterToDisposeBeforeStart = null;
+        CancellationTokenSource? delayCtsToCancel = null;
+        Task<ISpeechSynthesizerAdapter?>? createTask;
         ISpeechSynthesizerAdapter? existingSynthesizer;
         long generation;
+        TaskCompletionSource generationStopSignal;
 
         lock (_sync)
         {
@@ -124,61 +271,33 @@ public sealed class AzureSpeechEngine : ISpeechEngine
                 return SpeechSynthesisOutcome.CanceledByUser;
             }
 
+            delayCtsToCancel = DetachReconnectDelayCtsLocked();
+
             if (_synthesizerNeedsReset && _synthesizer is not null)
             {
-                adapterToDisposeBeforeStart = _synthesizer;
-                _synthesizer = null;
+                adapterToDisposeBeforeStart = DetachSynthesizerLocked();
                 _synthesizerNeedsReset = false;
             }
 
-            existingSynthesizer = _synthesizer;
+            _inSpeakCall = true;
+            _consecutiveRapidDisconnects = 0;
+            _consecutiveFailedPreconnects = 0;
+            _idleReconnectsWithoutSpeech = 0;
+            _stopDispatchedInGeneration = false;
+            _disconnectedDuringSpeak = false;
             generation = ++_activeGeneration;
             _speakStarted = false;
             _stopRequested = false;
             _inFlightStopTask = null;
+            generationStopSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _generationStopSignal = generationStopSignal;
+
+            existingSynthesizer = _synthesizer;
+            createTask = existingSynthesizer is null ? GetOrStartCreateSynthesizerTaskLocked() : null;
         }
 
+        CancelDelayCts(delayCtsToCancel);
         DisposeAdapterSafe(adapterToDisposeBeforeStart);
-
-        ISpeechSynthesizerAdapter synthesizer;
-        if (existingSynthesizer is not null)
-        {
-            synthesizer = existingSynthesizer;
-        }
-        else
-        {
-            // Create the synthesizer outside _sync so native initialization never blocks stop callbacks.
-            ISpeechSynthesizerAdapter created;
-            try
-            {
-                created = _synthesizerFactory();
-            }
-            catch (Exception ex)
-            {
-                _logger.Error("Failed to create Azure Speech synthesizer.", ex);
-                return SpeechSynthesisOutcome.Failed;
-            }
-
-            bool keepCreated = false;
-            lock (_sync)
-            {
-                if (!_disposed && generation == _activeGeneration && !cancellationToken.IsCancellationRequested && !_stopRequested)
-                {
-                    _synthesizer = created;
-                    keepCreated = true;
-                }
-            }
-
-            if (!keepCreated)
-            {
-                DisposeAdapterSafe(created);
-                return SpeechSynthesisOutcome.CanceledByUser;
-            }
-
-            synthesizer = created;
-        }
-
-        Task<SynthesizerCallResult>? speakTask = null;
 
         try
         {
@@ -187,21 +306,100 @@ public sealed class AzureSpeechEngine : ISpeechEngine
                 _ = RequestStopForGeneration(generation);
             });
 
-            _beforeStartHook?.Invoke();
+            ISpeechSynthesizerAdapter? synthesizer = existingSynthesizer;
+            if (synthesizer is null)
+            {
+                synthesizer = await createTask!.ConfigureAwait(false);
+                if (synthesizer is null)
+                {
+                    bool canceled;
+                    lock (_sync)
+                    {
+                        canceled = _disposed || cancellationToken.IsCancellationRequested || (_stopRequested && generation == _activeGeneration);
+                    }
 
+                    return canceled ? SpeechSynthesisOutcome.CanceledByUser : SpeechSynthesisOutcome.Failed;
+                }
+            }
+
+            // If a background pre-connect handshake is currently in flight, wait briefly for it to complete
+            // because calling SpeakSsmlAsync mid-handshake causes the Speech SDK to discard and restart it.
+            Task? connectingWaitTask = null;
+            TaskCompletionSource? staleConnectingTcs = null;
+            TimeSpan remainingJoinBudget = TimeSpan.Zero;
             lock (_sync)
             {
-                if (_disposed
-                    || generation != _activeGeneration
-                    || cancellationToken.IsCancellationRequested
-                    || _stopRequested)
+                if (!_disposed
+                    && generation == _activeGeneration
+                    && ReferenceEquals(synthesizer, _synthesizer)
+                    && _connectionState == ConnectionState.Connecting
+                    && _connectingTcs is not null)
                 {
-                    return SpeechSynthesisOutcome.CanceledByUser;
+                    TimeSpan elapsed = Stopwatch.GetElapsedTime(_connectingStartedTimestamp);
+                    if (elapsed < _preconnectJoinTimeout)
+                    {
+                        connectingWaitTask = _connectingTcs.Task;
+                        remainingJoinBudget = _preconnectJoinTimeout - elapsed;
+                    }
+                    else
+                    {
+                        staleConnectingTcs = _connectingTcs;
+                        _connectingTcs = null;
+                        _connectionState = ConnectionState.Disconnected;
+                    }
                 }
+            }
 
-                // Initiate SDK synthesis while holding _sync so RequestStop cannot interleave before start.
-                speakTask = synthesizer.SpeakSsmlAsync(ssml);
-                _speakStarted = true;
+            staleConnectingTcs?.TrySetResult();
+
+            if (connectingWaitTask is not null && remainingJoinBudget > TimeSpan.Zero)
+            {
+                bool timedOut = await WaitForPreconnectJoinAsync(
+                    connectingWaitTask,
+                    generationStopSignal.Task,
+                    remainingJoinBudget,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (timedOut)
+                {
+                    TaskCompletionSource? timedOutTcs = null;
+                    lock (_sync)
+                    {
+                        if (ReferenceEquals(synthesizer, _synthesizer)
+                            && _connectionState == ConnectionState.Connecting
+                            && _connectingTcs is not null
+                            && ReferenceEquals(_connectingTcs.Task, connectingWaitTask))
+                        {
+                            timedOutTcs = _connectingTcs;
+                            _connectingTcs = null;
+                            _connectionState = ConnectionState.Disconnected;
+                        }
+                    }
+
+                    timedOutTcs?.TrySetResult();
+                }
+            }
+
+            _beforeStartHook?.Invoke();
+
+            Task<SynthesizerCallResult> speakTask;
+            lock (_sdkStartLock)
+            {
+                lock (_sync)
+                {
+                    if (_disposed
+                        || generation != _activeGeneration
+                        || cancellationToken.IsCancellationRequested
+                        || _stopRequested)
+                    {
+                        return SpeechSynthesisOutcome.CanceledByUser;
+                    }
+
+                    // Initiate SDK synthesis under _sdkStartLock -> _sync so neither a delayed
+                    // background OpenConnection nor RequestStop can interleave before start.
+                    speakTask = synthesizer.SpeakSsmlAsync(ssml);
+                    _speakStarted = true;
+                }
             }
 
             SynthesizerCallResult result = await speakTask.ConfigureAwait(false);
@@ -278,6 +476,8 @@ public sealed class AzureSpeechEngine : ISpeechEngine
     public void Dispose()
     {
         ISpeechSynthesizerAdapter? toDispose;
+        CancellationTokenSource? delayCtsToCancel;
+        TaskCompletionSource? stopSignal;
 
         lock (_sync)
         {
@@ -287,13 +487,477 @@ public sealed class AzureSpeechEngine : ISpeechEngine
             }
 
             _disposed = true;
-            toDispose = _synthesizer;
-            _synthesizer = null;
+            delayCtsToCancel = DetachReconnectDelayCtsLocked();
+            toDispose = DetachSynthesizerLocked();
             _synthesizerNeedsReset = false;
+            stopSignal = _generationStopSignal;
+            _generationStopSignal = null;
+        }
+
+        stopSignal?.TrySetResult();
+        CancelDelayCts(delayCtsToCancel);
+
+        try
+        {
+            _disposeCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        // Wait for any in-flight OpenConnection() call to finish before disposing the adapter.
+        lock (_sdkStartLock)
+        {
         }
 
         // Never start a fire-and-forget StopSpeakingAsync here; callers must drain before Dispose.
         DisposeAdapterSafe(toDispose);
+        _disposeCts.Dispose();
+    }
+
+    private static Func<ISpeechSynthesizerAdapter> CreateFactory(AzureSpeechConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+
+        // Eagerly validate SDK configuration creation so reload fails cleanly before mutating live state.
+        SpeechConfig speechConfig = SpeechConfig.FromSubscription(config.Key, config.Region);
+        return () => new AzureSpeechSynthesizerAdapter(speechConfig);
+    }
+
+    private Task<ISpeechSynthesizerAdapter?> GetOrStartCreateSynthesizerTaskLocked()
+    {
+        if (_synthesizer is not null)
+        {
+            return Task.FromResult<ISpeechSynthesizerAdapter?>(_synthesizer);
+        }
+
+        if (_createSynthesizerTask is not null && !_createSynthesizerTask.IsCompleted)
+        {
+            return _createSynthesizerTask;
+        }
+
+        _createSynthesizerTask = Task.Run(CreateAndInstallSynthesizer);
+        return _createSynthesizerTask;
+    }
+
+    private ISpeechSynthesizerAdapter? CreateAndInstallSynthesizer()
+    {
+        ISpeechSynthesizerAdapter created;
+        try
+        {
+            created = _synthesizerFactory();
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Failed to create Azure Speech synthesizer.", ex);
+            lock (_sync)
+            {
+                _createSynthesizerTask = null;
+            }
+
+            return null;
+        }
+
+        bool installed = false;
+        lock (_sync)
+        {
+            _createSynthesizerTask = null;
+            if (!_disposed && _synthesizer is null)
+            {
+                AttachSynthesizerLocked(created);
+                installed = true;
+            }
+        }
+
+        if (!installed)
+        {
+            DisposeAdapterSafe(created);
+            lock (_sync)
+            {
+                return _disposed ? null : _synthesizer;
+            }
+        }
+
+        return created;
+    }
+
+    private void AttachSynthesizerLocked(ISpeechSynthesizerAdapter adapter)
+    {
+        _synthesizer = adapter;
+        _connectionState = ConnectionState.Disconnected;
+        _hasConnectedBefore = false;
+        _connectingTcs = null;
+
+        Action connectedHandler = () => OnAdapterConnected(adapter);
+        Action disconnectedHandler = () => OnAdapterDisconnected(adapter);
+        _connectedHandler = connectedHandler;
+        _disconnectedHandler = disconnectedHandler;
+
+        adapter.Connected += connectedHandler;
+        adapter.Disconnected += disconnectedHandler;
+    }
+
+    private ISpeechSynthesizerAdapter? DetachSynthesizerLocked()
+    {
+        ISpeechSynthesizerAdapter? current = _synthesizer;
+        if (current is not null)
+        {
+            if (_connectedHandler is not null)
+            {
+                current.Connected -= _connectedHandler;
+            }
+
+            if (_disconnectedHandler is not null)
+            {
+                current.Disconnected -= _disconnectedHandler;
+            }
+        }
+
+        _synthesizer = null;
+        _connectedHandler = null;
+        _disconnectedHandler = null;
+        _connectionState = ConnectionState.Disconnected;
+        _hasConnectedBefore = false;
+        _connectingTcs?.TrySetResult();
+        _connectingTcs = null;
+
+        return current;
+    }
+
+    private void OnAdapterConnected(ISpeechSynthesizerAdapter adapter)
+    {
+        TaskCompletionSource? connectingTcs = null;
+
+        lock (_sync)
+        {
+            if (_disposed || !ReferenceEquals(adapter, _synthesizer))
+            {
+                return;
+            }
+
+            _connectionState = ConnectionState.Connected;
+            _hasConnectedBefore = true;
+            _consecutiveFailedPreconnects = 0;
+            _lastConnectedTimestamp = Stopwatch.GetTimestamp();
+            connectingTcs = _connectingTcs;
+            _connectingTcs = null;
+        }
+
+        connectingTcs?.TrySetResult();
+    }
+
+    private void OnAdapterDisconnected(ISpeechSynthesizerAdapter adapter)
+    {
+        CancellationTokenSource? previousDelayCts = null;
+        TaskCompletionSource? connectingTcs = null;
+
+        lock (_sync)
+        {
+            if (_disposed || !ReferenceEquals(adapter, _synthesizer))
+            {
+                return;
+            }
+
+            bool wasConnected = _connectionState == ConnectionState.Connected;
+            _connectionState = ConnectionState.Disconnected;
+            connectingTcs = _connectingTcs;
+            _connectingTcs = null;
+
+            // Do not start reconnecting while synthesis or StopSpeakingAsync is active;
+            // record the disconnect so DrainStopAndCleanupAsync re-warms once drained.
+            if (_inSpeakCall)
+            {
+                if (wasConnected || _hasConnectedBefore)
+                {
+                    _disconnectedDuringSpeak = true;
+                }
+
+                goto Finish;
+            }
+
+            if (!_hasConnectedBefore)
+            {
+                goto Finish;
+            }
+
+            if (_idleReconnectsWithoutSpeech >= _maxIdleReconnectsWithoutSpeech)
+            {
+                _logger.Info("Idle WebSocket closed after maximum background reconnects without speech; deferring reconnect until next utterance.");
+                goto Finish;
+            }
+
+            TimeSpan delay;
+            if (wasConnected && Stopwatch.GetElapsedTime(_lastConnectedTimestamp) < _stableConnectionThreshold)
+            {
+                _consecutiveRapidDisconnects++;
+                if (_consecutiveRapidDisconnects > _maxConsecutiveRapidDisconnects)
+                {
+                    _logger.Warn("Suppressing background auto-reconnect after consecutive rapid disconnects; will reconnect on next utterance.");
+                    goto Finish;
+                }
+
+                int multiplier = 1 << (_consecutiveRapidDisconnects - 1);
+                delay = TimeSpan.FromMilliseconds(_idleReconnectBaseDelay.TotalMilliseconds * multiplier);
+            }
+            else
+            {
+                _consecutiveRapidDisconnects = 0;
+                delay = _idleReconnectBaseDelay;
+            }
+
+            _idleReconnectsWithoutSpeech++;
+            previousDelayCts = SchedulePreconnectLocked(delay, isIdleReconnect: true);
+        }
+
+    Finish:
+        connectingTcs?.TrySetResult();
+        CancelDelayCts(previousDelayCts);
+    }
+
+    private CancellationTokenSource? SchedulePreconnectLocked(TimeSpan delay, bool isIdleReconnect)
+    {
+        if (_disposed || _inSpeakCall)
+        {
+            return null;
+        }
+
+        CancellationTokenSource? previousDelayCts = DetachReconnectDelayCtsLocked();
+
+        CancellationTokenSource delayCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+        _reconnectDelayCts = delayCts;
+
+        _ = Task.Run(() => RunPreconnectAsync(delay, delayCts, isIdleReconnect));
+        return previousDelayCts;
+    }
+
+    private async Task RunPreconnectAsync(TimeSpan delay, CancellationTokenSource delayCts, bool isIdleReconnect)
+    {
+        try
+        {
+            if (delay > TimeSpan.Zero)
+            {
+                await Task.Delay(delay, delayCts.Token).ConfigureAwait(false);
+            }
+
+            if (delayCts.IsCancellationRequested)
+            {
+                return;
+            }
+
+            Task<ISpeechSynthesizerAdapter?>? createTask = null;
+            ISpeechSynthesizerAdapter? existingSynthesizer;
+
+            lock (_sync)
+            {
+                if (_disposed || _inSpeakCall || delayCts.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                if (_connectionState != ConnectionState.Disconnected)
+                {
+                    return;
+                }
+
+                existingSynthesizer = _synthesizer;
+                if (existingSynthesizer is null)
+                {
+                    createTask = GetOrStartCreateSynthesizerTaskLocked();
+                }
+            }
+
+            ISpeechSynthesizerAdapter? adapter = existingSynthesizer;
+            if (adapter is null)
+            {
+                adapter = await createTask!.ConfigureAwait(false);
+                if (adapter is null)
+                {
+                    return;
+                }
+            }
+
+            _beforeOpenConnectionHook?.Invoke();
+
+            TaskCompletionSource? connectingTcs = null;
+            Exception? openException = null;
+
+            lock (_sdkStartLock)
+            {
+                lock (_sync)
+                {
+                    if (_disposed
+                        || _inSpeakCall
+                        || delayCts.IsCancellationRequested
+                        || !ReferenceEquals(adapter, _synthesizer)
+                        || _connectionState != ConnectionState.Disconnected)
+                    {
+                        return;
+                    }
+
+                    connectingTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _connectingTcs = connectingTcs;
+                    _connectingStartedTimestamp = Stopwatch.GetTimestamp();
+                    _connectionState = ConnectionState.Connecting;
+                }
+
+                try
+                {
+                    adapter.OpenConnection();
+                }
+                catch (Exception ex)
+                {
+                    openException = ex;
+                }
+            }
+
+            if (openException is not null)
+            {
+                _logger.Warn($"Background Azure Speech {(isIdleReconnect ? "reconnect" : "pre-connect")} failed: {openException.Message}");
+                HandleFailedPreconnectAttempt(adapter, connectingTcs!, delayCts);
+                return;
+            }
+
+            // Watchdog: if OpenConnection produces neither Connected nor Disconnected within the attempt window,
+            // clear stale Connecting state and schedule bounded retry with backoff.
+            if (!connectingTcs!.Task.IsCompleted)
+            {
+                try
+                {
+                    await connectingTcs.Task.WaitAsync(_preconnectJoinTimeout, delayCts.Token).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    _logger.Warn($"Background Azure Speech {(isIdleReconnect ? "reconnect" : "pre-connect")} timed out waiting for WebSocket connection.");
+                    HandleFailedPreconnectAttempt(adapter, connectingTcs, delayCts);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected on dispose or when superseded by speech or another reconnect.
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn($"Background Azure Speech pre-connect task failed: {ex.Message}");
+        }
+        finally
+        {
+            lock (_sync)
+            {
+                if (ReferenceEquals(_reconnectDelayCts, delayCts))
+                {
+                    _reconnectDelayCts = null;
+                }
+            }
+
+            delayCts.Dispose();
+        }
+    }
+
+    private void HandleFailedPreconnectAttempt(
+        ISpeechSynthesizerAdapter adapter,
+        TaskCompletionSource attemptTcs,
+        CancellationTokenSource currentDelayCts)
+    {
+        CancellationTokenSource? previousDelayCts = null;
+        bool shouldCompleteTcs = false;
+
+        lock (_sync)
+        {
+            if (ReferenceEquals(adapter, _synthesizer) && ReferenceEquals(_connectingTcs, attemptTcs))
+            {
+                _connectionState = ConnectionState.Disconnected;
+                _connectingTcs = null;
+                shouldCompleteTcs = true;
+            }
+
+            if (_disposed || _inSpeakCall || currentDelayCts.IsCancellationRequested || !ReferenceEquals(adapter, _synthesizer))
+            {
+                goto Finish;
+            }
+
+            if (_idleReconnectsWithoutSpeech >= _maxIdleReconnectsWithoutSpeech)
+            {
+                goto Finish;
+            }
+
+            _consecutiveFailedPreconnects++;
+            if (_consecutiveFailedPreconnects > _maxConsecutiveRapidDisconnects)
+            {
+                _logger.Warn("Suppressing background pre-connect after consecutive failed attempts; will connect on next utterance.");
+                goto Finish;
+            }
+
+            int multiplier = 1 << (_consecutiveFailedPreconnects - 1);
+            TimeSpan backoff = TimeSpan.FromMilliseconds(_idleReconnectBaseDelay.TotalMilliseconds * multiplier);
+            _idleReconnectsWithoutSpeech++;
+            previousDelayCts = SchedulePreconnectLocked(backoff, isIdleReconnect: true);
+        }
+
+    Finish:
+        if (shouldCompleteTcs)
+        {
+            attemptTcs.TrySetResult();
+        }
+
+        if (!ReferenceEquals(previousDelayCts, currentDelayCts))
+        {
+            CancelDelayCts(previousDelayCts);
+        }
+    }
+
+    private static async Task<bool> WaitForPreconnectJoinAsync(
+        Task connectingTask,
+        Task stopSignalTask,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        if (connectingTask.IsCompleted || stopSignalTask.IsCompleted || cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+
+        try
+        {
+            Task completed = await Task.WhenAny(connectingTask, stopSignalTask)
+                .WaitAsync(timeout, cancellationToken)
+                .ConfigureAwait(false);
+            _ = completed;
+            return false;
+        }
+        catch (TimeoutException)
+        {
+            // Pre-connect did not finish within the join window; proceed directly to synthesis.
+            return true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Caller canceled; SpeakSsmlAsync will observe cancellation and return CanceledByUser.
+            return false;
+        }
+    }
+
+    private CancellationTokenSource? DetachReconnectDelayCtsLocked()
+    {
+        CancellationTokenSource? current = _reconnectDelayCts;
+        _reconnectDelayCts = null;
+        return current;
+    }
+
+    private static void CancelDelayCts(CancellationTokenSource? cts)
+    {
+        if (cts is null)
+        {
+            return;
+        }
+
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     private Task RequestStopForGeneration(long targetGeneration)
@@ -312,6 +976,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
         }
 
         _stopRequested = true;
+        _generationStopSignal?.TrySetResult();
 
         if (!_speakStarted || _synthesizer is null)
         {
@@ -320,6 +985,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
 
         if (_inFlightStopTask is null)
         {
+            _stopDispatchedInGeneration = true;
             ISpeechSynthesizerAdapter synthesizer = _synthesizer;
             _inFlightStopTask = InvokeStopSafeAsync(synthesizer);
         }
@@ -342,6 +1008,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
     private async Task DrainStopAndCleanupAsync(long generation)
     {
         ISpeechSynthesizerAdapter? faultedToDispose = null;
+        CancellationTokenSource? previousDelayCts = null;
 
         while (true)
         {
@@ -360,14 +1027,26 @@ public sealed class AzureSpeechEngine : ISpeechEngine
                 }
                 else
                 {
+                    bool shouldRewarm = _stopDispatchedInGeneration || _disconnectedDuringSpeak;
                     _speakStarted = false;
                     _inFlightStopTask = null;
+                    _generationStopSignal = null;
+                    _inSpeakCall = false;
+                    _stopDispatchedInGeneration = false;
+                    _disconnectedDuringSpeak = false;
 
                     if (_synthesizerNeedsReset && _synthesizer is not null)
                     {
-                        faultedToDispose = _synthesizer;
-                        _synthesizer = null;
+                        faultedToDispose = DetachSynthesizerLocked();
                         _synthesizerNeedsReset = false;
+                    }
+                    else if (!_disposed
+                        && shouldRewarm
+                        && _synthesizer is not null
+                        && _connectionState == ConnectionState.Disconnected)
+                    {
+                        // Re-warm immediately when an SDK stop or mid-speak disconnect left the socket closed.
+                        previousDelayCts = SchedulePreconnectLocked(TimeSpan.Zero, isIdleReconnect: false);
                     }
 
                     break;
@@ -387,6 +1066,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
             }
         }
 
+        CancelDelayCts(previousDelayCts);
         DisposeAdapterSafe(faultedToDispose);
     }
 
@@ -405,5 +1085,12 @@ public sealed class AzureSpeechEngine : ISpeechEngine
         {
             _logger.Error("Disposing Azure Speech synthesizer failed.", ex);
         }
+    }
+
+    private enum ConnectionState
+    {
+        Disconnected = 0,
+        Connecting = 1,
+        Connected = 2,
     }
 }

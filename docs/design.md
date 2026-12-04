@@ -162,7 +162,7 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
   4. Pause new playback admission on `PlaybackCoordinator` and call `StopAndWaitAsync(reloadStopTimeout, _shutdownCts.Token)` (default `5 seconds`).
   5. If stopping times out or `_isExiting` is `true`, dispose the unused replacement engine, log the reason, leave the active engine untouched (on timeout), and abort the reload.
   6. Update hotkey registration whenever `!hotkeyWindow.IsRegistered` or the parsed `HotkeyChord` changed; if registering the new hotkey fails, attempt to restore the previous hotkey (if one was registered) and log the Win32 error code.
-  7. Commit the new configuration and replacement `AzureSpeechEngine` into `PlaybackCoordinator`, then dispose the previous engine (which is guaranteed idle because Step 4 drained it).
+  7. Commit the new configuration and replacement `AzureSpeechEngine` into `PlaybackCoordinator`, trigger background `Preconnect()` on the newly active engine, then dispose the previous engine (which is guaranteed idle because Step 4 drained it).
   8. In `finally`, resume playback admission (unless `_isExiting` is `true`), re-enable the **Reload configuration** menu item on the UI thread (unless exiting/disposed), refresh the tray tooltip, and release `_lifecycleGate`.
 - **Bounded Exit flow**:
   1. Mark `_isExiting = true`, cancel `_shutdownCts`, disable tray menu items, unregister the global hotkey, and pause new playback admission.
@@ -243,7 +243,15 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
 
 ### 3.6 Azure Speech Engine (`AzureSpeechEngine`)
 
-- Wraps `Microsoft.CognitiveServices.Speech.SpeechSynthesizer` with `SpeechConfig.FromSubscription(key, region)` and `AudioConfig.FromDefaultSpeakerOutput()`.
+- Wraps `Microsoft.CognitiveServices.Speech.SpeechSynthesizer` with `SpeechConfig.FromSubscription(key, region)`, `AudioConfig.FromDefaultSpeakerOutput()`, and `Connection.FromSpeechSynthesizer(synthesizer)`.
+- **Background automatic pre-connection**:
+  - `ISpeechEngine.Preconnect()` initiates an asynchronous WebSocket handshake via `Connection.Open(forContinuousRecognition: true)` on a background thread without blocking UI startup or configuration reload.
+  - `NarratorApplicationContext` calls `Preconnect()` only after initial startup succeeds or after a configuration reload commits the replacement engine, never inside the engine constructor or on an aborted reload.
+  - Because `StopSpeakingAsync()` tears down the underlying Azure Speech WebSocket (even when racing a `SynthesizingAudioCompleted` result), `AzureSpeechEngine` automatically schedules a background `Preconnect` once cleanup drains whenever an SDK stop was dispatched or a mid-speak disconnect left the socket closed.
+  - When a previously connected idle WebSocket fires `Connection.Disconnected` outside an active synthesis call, or when a background open attempt throws or times out silently without firing `Connected`/`Disconnected`, `AzureSpeechEngine` runs a watchdog and schedules bounded exponential-backoff retries capped by consecutive-failure and idle-reconnect limits so offline or invalid-credential states never loop indefinitely.
+  - Background `OpenConnection()` and foreground `SpeakSsmlAsync()` admission are serialized under an internal start lock (`_sdkStartLock`) ordered ahead of `_sync`, preventing superseded background opens from colliding with foreground synthesis or adapter disposal.
+  - Because calling `SpeechSynthesizer.SpeakSsmlAsync` while `Connection.Open(true)` is still handshaking causes the Speech SDK to discard and restart the connection from scratch, `SpeakSsmlAsync` joins an in-flight pre-connect handshake (bounded by a 5-second join timeout and immediately cancellable by the caller's token or `StopAsync()`) before invoking the SDK.
+  - `AzureSpeechSynthesizerAdapter` serializes `OpenConnection()` against `Dispose()` and unsubscribes connection events before disposing `Connection`, `SpeechSynthesizer`, and `AudioConfig`.
 - **Serialized start-versus-stop ordering**:
   - Uses a lightweight lock (`_sync`) guarding `_synthesizer`, `_audioConfig`, `_disposed`, `_activeGeneration`, `_speakStarted`, `_stopRequested`, `_inFlightStopTask`, and `_synthesizerNeedsReset`, without ever holding `_sync` across `await`.
   - When `SpeakSsmlAsync(string ssml, CancellationToken ct)` enters:

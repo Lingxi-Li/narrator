@@ -94,6 +94,7 @@ public sealed class NarratorApplicationContextTests
                     exitTotalTimeout: TimeSpan.FromSeconds(1));
 
                 Assert.Single(createdEngines);
+                Assert.Equal(1, createdEngines[0].PreconnectCalls);
                 Assert.Equal("key-v1", context.ActiveConfig!.AzureSpeech.Key);
                 Assert.Equal("Ctrl+Shift+;", hotkey.CurrentChord!.Value.DisplayText);
 
@@ -106,6 +107,7 @@ public sealed class NarratorApplicationContextTests
                 Assert.Equal("key-v1", context.ActiveConfig!.AzureSpeech.Key);
                 Assert.Same(createdEngines[0], context.ActiveEngine);
                 Assert.False(createdEngines[0].Disposed);
+                Assert.Equal(1, createdEngines[0].PreconnectCalls);
                 Assert.Equal("Ctrl+Shift+;", hotkey.CurrentChord!.Value.DisplayText);
             });
         }
@@ -128,16 +130,23 @@ public sealed class NarratorApplicationContextTests
                     FailPredicate = chord => chord.VirtualKey == 0x78u, // Fail F9
                 };
 
+                var createdEngines = new List<StubSpeechEngine>();
                 using var context = new NarratorApplicationContext(
                     configPath,
                     NullAppLogger.Instance,
                     new StubClipboardReader("hello"),
                     hotkey,
-                    (_, _) => new StubSpeechEngine(),
+                    (_, _) =>
+                    {
+                        var eng = new StubSpeechEngine();
+                        createdEngines.Add(eng);
+                        return eng;
+                    },
                     reloadStopTimeout: TimeSpan.FromSeconds(1),
                     exitTotalTimeout: TimeSpan.FromSeconds(1));
 
                 Assert.Equal("Ctrl+Shift+;", hotkey.CurrentChord!.Value.DisplayText);
+                Assert.Equal(1, createdEngines[0].PreconnectCalls);
 
                 File.WriteAllText(
                     configPath,
@@ -148,6 +157,8 @@ public sealed class NarratorApplicationContextTests
                 Assert.True(hotkey.IsRegistered);
                 Assert.Equal("Ctrl+Shift+;", hotkey.CurrentChord!.Value.DisplayText);
                 Assert.Equal("key-v2", context.ActiveConfig!.AzureSpeech.Key);
+                Assert.Equal(2, createdEngines.Count);
+                Assert.Equal(1, createdEngines[1].PreconnectCalls);
             });
         }
         finally
@@ -200,6 +211,7 @@ public sealed class NarratorApplicationContextTests
                 Assert.Same(createdEngines[0], context.ActiveEngine);
                 Assert.False(createdEngines[0].Disposed, "Active engine must not be disposed when stop timed out.");
                 Assert.True(createdEngines[1].Disposed, "Unused replacement engine must be disposed when reload aborts.");
+                Assert.Equal(0, createdEngines[1].PreconnectCalls);
                 Assert.Equal("key-v1", context.ActiveConfig!.AzureSpeech.Key);
 
                 neverFinishSpeak.TrySetResult(SpeechSynthesisOutcome.CanceledByUser);
@@ -319,6 +331,9 @@ public sealed class NarratorApplicationContextTests
         }
 
         public bool Disposed { get; private set; }
+        public int PreconnectCalls { get; private set; }
+
+        public void Preconnect() => PreconnectCalls++;
 
         public Task<SpeechSynthesisOutcome> SpeakSsmlAsync(string ssml, CancellationToken cancellationToken)
             => _onSpeak(ssml, cancellationToken);
