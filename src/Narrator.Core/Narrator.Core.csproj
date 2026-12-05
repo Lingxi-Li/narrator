@@ -8,6 +8,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Narrator" />
     <InternalsVisibleTo Include="Narrator.Core.Tests" />
   </ItemGroup>
 

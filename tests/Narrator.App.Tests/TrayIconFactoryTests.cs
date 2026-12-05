@@ -15,4 +15,25 @@ public sealed class TrayIconFactoryTests
         Assert.Equal(32, icon.Height);
         Assert.NotEqual(IntPtr.Zero, icon.Handle);
     }
+
+    [Fact]
+    public void CreateSpeakingIcon_ReturnsValid32x32GreenIconDistinctFromDefault()
+    {
+        using Icon defaultIcon = TrayIconFactory.CreateDefaultIcon();
+        using Icon speakingIcon = TrayIconFactory.CreateSpeakingIcon();
+
+        Assert.Equal(32, speakingIcon.Width);
+        Assert.Equal(32, speakingIcon.Height);
+        Assert.NotEqual(IntPtr.Zero, speakingIcon.Handle);
+
+        using Bitmap defaultBitmap = defaultIcon.ToBitmap();
+        using Bitmap speakingBitmap = speakingIcon.ToBitmap();
+
+        // Sample an interior background pixel outside the white speaker glyph.
+        Color defaultPixel = defaultBitmap.GetPixel(16, 4);
+        Color speakingPixel = speakingBitmap.GetPixel(16, 4);
+
+        Assert.True(defaultPixel.B > defaultPixel.G, $"Expected blue default background pixel, got {defaultPixel}.");
+        Assert.True(speakingPixel.G > speakingPixel.B && speakingPixel.G > speakingPixel.R, $"Expected green speaking background pixel, got {speakingPixel}.");
+    }
 }

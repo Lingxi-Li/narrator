@@ -282,6 +282,170 @@ public sealed class NarratorApplicationContextTests
         }
     }
 
+    [Fact]
+    public void TrayIcon_SwitchesToGreenInPreparingAndSpeaking_AndRevertsOnInterrupt()
+    {
+        string configPath = WriteTempConfig("key-v1");
+        try
+        {
+            RunOnWinFormsStaThread(async () =>
+            {
+                var hotkey = new FakeGlobalHotkey();
+                var prepareEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releasePrepare = new ManualResetEventSlim(false);
+                var speakStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseSpeak = new TaskCompletionSource<SpeechSynthesisOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseStop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                using var context = new NarratorApplicationContext(
+                    configPath,
+                    NullAppLogger.Instance,
+                    new StubClipboardReader("Hello tray feedback"),
+                    hotkey,
+                    (_, _) => new StubSpeechEngine(
+                        onSpeak: (_, _) =>
+                        {
+                            speakStarted.TrySetResult();
+                            return releaseSpeak.Task;
+                        },
+                        onStop: () => releaseStop.Task),
+                    reloadStopTimeout: TimeSpan.FromSeconds(1),
+                    exitTotalTimeout: TimeSpan.FromSeconds(1),
+                    beforePrepareHook: () =>
+                    {
+                        prepareEntered.TrySetResult();
+                        releasePrepare.Wait(TimeSpan.FromSeconds(5));
+                    });
+
+                Assert.False(context.IsSpeakingIconActive);
+
+                // Trigger playback -> switches to green immediately while still in Preparing.
+                hotkey.RaisePressed();
+                await prepareEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await WaitUntilAsync(() => context.IsSpeakingIconActive, TimeSpan.FromSeconds(5));
+                Assert.Equal(PlaybackState.Preparing, context.PlaybackState);
+                Assert.True(context.IsSpeakingIconActive);
+                Assert.Equal("Narrator - Speaking", context.CurrentTooltip);
+
+                // Advance into Speaking -> remains green.
+                releasePrepare.Set();
+                await speakStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(PlaybackState.Speaking, context.PlaybackState);
+                Assert.True(context.IsSpeakingIconActive);
+
+                // Press hotkey again to interrupt -> enters Stopping and immediately reverts to default blue icon.
+                hotkey.RaisePressed();
+                await WaitUntilAsync(() => !context.IsSpeakingIconActive, TimeSpan.FromSeconds(5));
+                Assert.False(context.IsSpeakingIconActive);
+                Assert.Equal("Narrator", context.CurrentTooltip);
+
+                releaseSpeak.TrySetResult(SpeechSynthesisOutcome.CanceledByUser);
+                releaseStop.TrySetResult();
+                await WaitUntilAsync(() => context.PlaybackState == PlaybackState.Idle, TimeSpan.FromSeconds(5));
+                Assert.False(context.IsSpeakingIconActive);
+            });
+        }
+        finally
+        {
+            File.Delete(configPath);
+        }
+    }
+
+    [Fact]
+    public void TrayIcon_RevertsToDefaultAfterUninterruptedCompletion()
+    {
+        string configPath = WriteTempConfig("key-v1");
+        try
+        {
+            RunOnWinFormsStaThread(async () =>
+            {
+                var hotkey = new FakeGlobalHotkey();
+                var speakStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseSpeak = new TaskCompletionSource<SpeechSynthesisOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                using var context = new NarratorApplicationContext(
+                    configPath,
+                    NullAppLogger.Instance,
+                    new StubClipboardReader("Complete naturally"),
+                    hotkey,
+                    (_, _) => new StubSpeechEngine(
+                        onSpeak: (_, _) =>
+                        {
+                            speakStarted.TrySetResult();
+                            return releaseSpeak.Task;
+                        }),
+                    reloadStopTimeout: TimeSpan.FromSeconds(1),
+                    exitTotalTimeout: TimeSpan.FromSeconds(1));
+
+                Assert.False(context.IsSpeakingIconActive);
+
+                hotkey.RaisePressed();
+                await speakStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await WaitUntilAsync(() => context.IsSpeakingIconActive, TimeSpan.FromSeconds(5));
+                Assert.True(context.IsSpeakingIconActive);
+                Assert.Equal("Narrator - Speaking", context.CurrentTooltip);
+
+                // Complete synthesis naturally without interrupting -> icon and tooltip revert via UI callback.
+                releaseSpeak.TrySetResult(SpeechSynthesisOutcome.Completed);
+                await WaitUntilAsync(() => context.PlaybackState == PlaybackState.Idle && !context.IsSpeakingIconActive, TimeSpan.FromSeconds(5));
+                Assert.False(context.IsSpeakingIconActive);
+                Assert.Equal("Narrator", context.CurrentTooltip);
+            });
+        }
+        finally
+        {
+            File.Delete(configPath);
+        }
+    }
+
+    [Fact]
+    public void TrayIcon_EmptyClipboardNoOp_RemainsDefaultIcon()
+    {
+        string configPath = WriteTempConfig("key-v1");
+        try
+        {
+            RunOnWinFormsStaThread(async () =>
+            {
+                var hotkey = new FakeGlobalHotkey();
+
+                using var context = new NarratorApplicationContext(
+                    configPath,
+                    NullAppLogger.Instance,
+                    new StubClipboardReader("   "),
+                    hotkey,
+                    (_, _) => new StubSpeechEngine(),
+                    reloadStopTimeout: TimeSpan.FromSeconds(1),
+                    exitTotalTimeout: TimeSpan.FromSeconds(1));
+
+                Assert.False(context.IsSpeakingIconActive);
+
+                hotkey.RaisePressed();
+                await Task.Delay(50);
+
+                Assert.False(context.IsSpeakingIconActive);
+                Assert.Equal(PlaybackState.Idle, context.PlaybackState);
+            });
+        }
+        finally
+        {
+            File.Delete(configPath);
+        }
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> predicate, TimeSpan timeout)
+    {
+        var sw = Stopwatch.StartNew();
+        while (!predicate())
+        {
+            if (sw.Elapsed >= timeout)
+            {
+                throw new TimeoutException($"Condition was not met within {timeout.TotalMilliseconds:F0}ms.");
+            }
+
+            await Task.Delay(10);
+        }
+    }
+
     private sealed class StubClipboardReader(string? text) : IClipboardReader
     {
         public string? TryReadText() => text;
@@ -324,10 +488,14 @@ public sealed class NarratorApplicationContextTests
     private sealed class StubSpeechEngine : ISpeechEngine
     {
         private readonly Func<string, CancellationToken, Task<SpeechSynthesisOutcome>> _onSpeak;
+        private readonly Func<Task> _onStop;
 
-        public StubSpeechEngine(Func<string, CancellationToken, Task<SpeechSynthesisOutcome>>? onSpeak = null)
+        public StubSpeechEngine(
+            Func<string, CancellationToken, Task<SpeechSynthesisOutcome>>? onSpeak = null,
+            Func<Task>? onStop = null)
         {
             _onSpeak = onSpeak ?? ((_, _) => Task.FromResult(SpeechSynthesisOutcome.Completed));
+            _onStop = onStop ?? (() => Task.CompletedTask);
         }
 
         public bool Disposed { get; private set; }
@@ -338,7 +506,7 @@ public sealed class NarratorApplicationContextTests
         public Task<SpeechSynthesisOutcome> SpeakSsmlAsync(string ssml, CancellationToken cancellationToken)
             => _onSpeak(ssml, cancellationToken);
 
-        public Task StopAsync() => Task.CompletedTask;
+        public Task StopAsync() => _onStop();
 
         public void Dispose() => Disposed = true;
     }

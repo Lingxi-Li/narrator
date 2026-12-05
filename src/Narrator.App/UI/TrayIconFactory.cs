@@ -5,7 +5,14 @@ namespace Narrator.App.UI;
 
 public static class TrayIconFactory
 {
-    public static Icon CreateDefaultIcon()
+    internal static readonly Color DefaultBackgroundColor = Color.FromArgb(0, 120, 212);
+    internal static readonly Color SpeakingBackgroundColor = Color.FromArgb(22, 163, 74);
+
+    public static Icon CreateDefaultIcon() => CreateIcon(DefaultBackgroundColor);
+
+    public static Icon CreateSpeakingIcon() => CreateIcon(SpeakingBackgroundColor);
+
+    private static Icon CreateIcon(Color backgroundColor)
     {
         using var bitmap = new Bitmap(32, 32);
         using (Graphics g = Graphics.FromImage(bitmap))
@@ -13,7 +20,7 @@ public static class TrayIconFactory
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Color.Transparent);
 
-            using var bgBrush = new SolidBrush(Color.FromArgb(0, 120, 212));
+            using var bgBrush = new SolidBrush(backgroundColor);
             g.FillEllipse(bgBrush, 1, 1, 30, 30);
 
             // Draw minimalist speaker cone + sound waves in white.

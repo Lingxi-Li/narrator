@@ -28,6 +28,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
     private readonly ToolStripMenuItem _reloadMenuItem;
     private readonly ToolStripMenuItem _exitMenuItem;
     private readonly Icon _trayIcon;
+    private readonly Icon _speakingTrayIcon;
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private readonly CancellationTokenSource _shutdownCts = new();
 
@@ -57,7 +58,8 @@ public sealed class NarratorApplicationContext : ApplicationContext
         Func<AzureSpeechConfig, IAppLogger, ISpeechEngine> engineFactory,
         TimeSpan reloadStopTimeout,
         TimeSpan exitTotalTimeout,
-        bool showTrayIcon = false)
+        bool showTrayIcon = false,
+        Action? beforePrepareHook = null)
     {
         _configPath = configPath ?? throw new ArgumentNullException(nameof(configPath));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -68,32 +70,42 @@ public sealed class NarratorApplicationContext : ApplicationContext
         _uiContext = SynchronizationContext.Current
             ?? throw new InvalidOperationException("WindowsFormsSynchronizationContext must be installed before creating NarratorApplicationContext.");
 
-        _trayIcon = TrayIconFactory.CreateDefaultIcon();
-        _reloadMenuItem = new ToolStripMenuItem("Reload configuration", null, OnReloadClicked);
-        _exitMenuItem = new ToolStripMenuItem("Exit", null, OnExitClicked);
-
-        _contextMenu = new ContextMenuStrip();
-        _contextMenu.Items.Add(_reloadMenuItem);
-        _contextMenu.Items.Add(_exitMenuItem);
-
-        _notifyIcon = new NotifyIcon
+        try
         {
-            Icon = _trayIcon,
-            ContextMenuStrip = _contextMenu,
-            Visible = showTrayIcon,
-            Text = TruncateTooltip("Narrator"),
-        };
+            _trayIcon = TrayIconFactory.CreateDefaultIcon();
+            _speakingTrayIcon = TrayIconFactory.CreateSpeakingIcon();
+            _reloadMenuItem = new ToolStripMenuItem("Reload configuration", null, OnReloadClicked);
+            _exitMenuItem = new ToolStripMenuItem("Exit", null, OnExitClicked);
 
-        _hotkeyWindow.HotkeyPressed += OnHotkeyPressed;
+            _contextMenu = new ContextMenuStrip();
+            _contextMenu.Items.Add(_reloadMenuItem);
+            _contextMenu.Items.Add(_exitMenuItem);
 
-        _coordinator = new PlaybackCoordinator(clipboardReader, _logger);
-        _coordinator.StateChanged += OnPlaybackStateChanged;
+            _notifyIcon = new NotifyIcon
+            {
+                Icon = _trayIcon,
+                ContextMenuStrip = _contextMenu,
+                Visible = showTrayIcon,
+                Text = TruncateTooltip("Narrator"),
+            };
 
-        LoadInitialConfiguration();
-        UpdateTooltipOnUiThread();
+            _hotkeyWindow.HotkeyPressed += OnHotkeyPressed;
+
+            _coordinator = new PlaybackCoordinator(clipboardReader, _logger, beforePrepareHook);
+            _coordinator.StateChanged += OnPlaybackStateChanged;
+
+            LoadInitialConfiguration();
+            UpdateTooltipOnUiThread();
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
     }
 
     internal string CurrentTooltip => _notifyIcon.Text;
+    internal bool IsSpeakingIconActive => ReferenceEquals(_notifyIcon.Icon, _speakingTrayIcon);
     internal AppConfig? ActiveConfig => _activeConfig;
     internal ISpeechEngine? ActiveEngine => _activeEngine;
     internal PlaybackState PlaybackState => _coordinator.State;
@@ -411,6 +423,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
             _notifyIcon.Dispose();
             _contextMenu.Dispose();
             _trayIcon.Dispose();
+            _speakingTrayIcon.Dispose();
         }
 
         ExitThread();
@@ -422,15 +435,29 @@ public sealed class NarratorApplicationContext : ApplicationContext
         {
             _isExiting = true;
             _shutdownCts.Cancel();
-            _coordinator.PauseAdmission();
-            _coordinator.StateChanged -= OnPlaybackStateChanged;
-            _hotkeyWindow.HotkeyPressed -= OnHotkeyPressed;
-            _hotkeyWindow.Dispose();
+            if (_coordinator is not null)
+            {
+                _coordinator.PauseAdmission();
+                _coordinator.StateChanged -= OnPlaybackStateChanged;
+            }
 
-            _notifyIcon.Visible = false;
-            _notifyIcon.Dispose();
-            _contextMenu.Dispose();
-            _trayIcon.Dispose();
+            if (_hotkeyWindow is not null)
+            {
+                _hotkeyWindow.HotkeyPressed -= OnHotkeyPressed;
+                _hotkeyWindow.Dispose();
+            }
+
+            if (_notifyIcon is not null)
+            {
+                _notifyIcon.Visible = false;
+                _notifyIcon.Dispose();
+            }
+
+            _contextMenu?.Dispose();
+            _reloadMenuItem?.Dispose();
+            _exitMenuItem?.Dispose();
+            _trayIcon?.Dispose();
+            _speakingTrayIcon?.Dispose();
             _disposed = true;
         }
 
@@ -485,6 +512,13 @@ public sealed class NarratorApplicationContext : ApplicationContext
             return;
         }
 
+        bool isSpeaking = _coordinator.State is PlaybackState.Preparing or PlaybackState.Speaking;
+        Icon targetIcon = isSpeaking ? _speakingTrayIcon : _trayIcon;
+        if (!ReferenceEquals(_notifyIcon.Icon, targetIcon))
+        {
+            _notifyIcon.Icon = targetIcon;
+        }
+
         string statusText;
         if (_activeConfig is null)
         {
@@ -494,7 +528,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
         {
             statusText = "Narrator - Hotkey error";
         }
-        else if (_coordinator.State is PlaybackState.Preparing or PlaybackState.Speaking)
+        else if (isSpeaking)
         {
             statusText = "Narrator - Speaking";
         }

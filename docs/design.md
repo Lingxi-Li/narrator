@@ -140,7 +140,8 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
 ### 3.2 System Tray Host and Lifecycle Serialization (`NarratorApplicationContext`)
 
 - `NarratorApplicationContext` inherits from `System.Windows.Forms.ApplicationContext` and never creates a visible `Form`.
-- It creates a `NotifyIcon` with a programmatically generated icon (`TrayIconFactory`, 32x32 icon converted via `GetHicon` with `DestroyIcon` cleanup of the temporary native handle after cloning) and a `ContextMenuStrip` containing two items: **Reload configuration** and **Exit**.
+- It creates a `NotifyIcon` with programmatically generated 32x32 icons (`TrayIconFactory`, converted via `GetHicon` with `DestroyIcon` cleanup of the temporary native handle after cloning) and a `ContextMenuStrip` containing two items: **Reload configuration** and **Exit**.
+- Both idle (blue) and active-speaking (green) `Icon` instances are pre-created once on startup and swapped on the UI thread via the captured `SynchronizationContext`: the tray icon switches to green when `PlaybackState` is `Preparing` or `Speaking` (giving immediate visual feedback on hotkey trigger) and returns to blue when `Stopping` or `Idle`.
 - Tray tooltip text is capped to WinForms' 63-character limit and updated exclusively on the UI thread via the captured `SynchronizationContext`:
   - `Narrator` when idle with valid config and active hotkey.
   - `Narrator - Speaking` when preparing or speaking.

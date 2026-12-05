@@ -8,6 +8,7 @@ public sealed class PlaybackCoordinator
 {
     private readonly IClipboardReader _clipboardReader;
     private readonly IAppLogger _logger;
+    private readonly Action? _beforePrepareHook;
     private readonly object _gate = new();
 
     private AppConfig? _config;
@@ -21,9 +22,15 @@ public sealed class PlaybackCoordinator
     private Task? _stopTask;
 
     public PlaybackCoordinator(IClipboardReader clipboardReader, IAppLogger? logger = null)
+        : this(clipboardReader, logger, beforePrepareHook: null)
+    {
+    }
+
+    internal PlaybackCoordinator(IClipboardReader clipboardReader, IAppLogger? logger, Action? beforePrepareHook)
     {
         _clipboardReader = clipboardReader ?? throw new ArgumentNullException(nameof(clipboardReader));
         _logger = logger ?? NullAppLogger.Instance;
+        _beforePrepareHook = beforePrepareHook;
     }
 
     public event Action<PlaybackState>? StateChanged;
@@ -245,6 +252,7 @@ public sealed class PlaybackCoordinator
         try
         {
             await preparingPublishedTask.ConfigureAwait(false);
+            _beforePrepareHook?.Invoke();
 
             string? processed = TextProcessingPipeline.Process(rawText, config.TextRules, _logger, ct);
             if (string.IsNullOrWhiteSpace(processed))
