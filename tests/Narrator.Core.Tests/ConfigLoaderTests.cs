@@ -50,7 +50,7 @@ public sealed class ConfigLoaderTests
         ConfigLoadResult result = ConfigLoader.LoadFromJson(json);
 
         Assert.True(result.IsSuccess, string.Join("; ", result.Errors));
-        Assert.Equal("zh-CN-XiaoxiaoMultilingualNeural", result.Config!.AzureSpeech.VoiceName);
+        Assert.Equal("zh-CN-Xiaoxiao2:DragonHDFlashLatestNeural", result.Config!.AzureSpeech.VoiceName);
         Assert.Equal(80, result.Config.Ssml.CjkLatinBreakMs);
         Assert.NotEmpty(result.Config.TextRules);
     }

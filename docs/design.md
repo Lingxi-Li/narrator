@@ -290,7 +290,7 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
   "azureSpeech": {
     "key": "YOUR_AZURE_SPEECH_KEY",
     "region": "southeastasia",
-    "voiceName": "zh-CN-XiaoxiaoMultilingualNeural"
+    "voiceName": "zh-CN-Xiaoxiao2:DragonHDFlashLatestNeural"
   },
   "hotkey": "Ctrl+Shift+;",
   "ssml": {
