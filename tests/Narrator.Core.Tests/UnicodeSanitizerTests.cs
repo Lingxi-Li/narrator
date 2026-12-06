@@ -28,4 +28,16 @@ public sealed class UnicodeSanitizerTests
         Assert.Equal(input, sanitized);
         Assert.False(UnicodeSanitizer.ContainsInvalidXmlCharacters(input));
     }
+
+    [Fact]
+    public void StripInvisibleFormatCharacters_RemovesBomZwspSoftHyphenAndWordJoinerOnly()
+    {
+        // U+FEFF (BOM), U+200B (ZWSP), U+00AD (soft hyphen), U+2060 (word joiner) are removed,
+        // while emoji ZWJ (U+200D) and ordinary characters are preserved.
+        string input = "\uFEFFHello\u200B wo\u00ADrld\u2060 \uD83D\uDC69\u200D\uD83D\uDCBB!";
+
+        string cleaned = UnicodeSanitizer.StripInvisibleFormatCharacters(input);
+
+        Assert.Equal("Hello world \uD83D\uDC69\u200D\uD83D\uDCBB!", cleaned);
+    }
 }

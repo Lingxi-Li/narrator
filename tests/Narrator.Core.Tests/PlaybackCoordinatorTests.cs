@@ -314,6 +314,494 @@ public sealed class PlaybackCoordinatorTests
         Assert.Equal(PlaybackState.Idle, coordinator.State);
     }
 
+    [Theory]
+    [InlineData(SpeechSynthesisOutcome.QuotaExceeded, SpeechAlertKind.QuotaExceeded)]
+    [InlineData(SpeechSynthesisOutcome.QuotaOrAccessDenied, SpeechAlertKind.QuotaOrAccessDenied)]
+    [InlineData(SpeechSynthesisOutcome.AuthenticationError, SpeechAlertKind.AuthenticationError)]
+    [InlineData(SpeechSynthesisOutcome.RateOrQuotaLimited, SpeechAlertKind.RateOrQuotaLimited)]
+    public async Task OnHotkeyPressed_AlertOutcomeOnFirstChunk_LatchesAlertBeforeIdleAndAbortsRemainingChunks(
+        SpeechSynthesisOutcome outcome,
+        SpeechAlertKind expectedAlert)
+    {
+        string twoChunks = new string('a', 180) + "\n\n" + new string('b', 180);
+        var clipboard = new StubClipboardReader(twoChunks);
+        SpeechAlertKind alertObservedOnIdle = SpeechAlertKind.None;
+        var idleReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var engine = new FakeSpeechEngine(onSpeak: (_, _) => Task.FromResult(outcome));
+        var coordinator = new PlaybackCoordinator(clipboard);
+        coordinator.StateChanged += s =>
+        {
+            if (s == PlaybackState.Idle)
+            {
+                alertObservedOnIdle = coordinator.ActiveAlert;
+                idleReached.TrySetResult();
+            }
+        };
+        coordinator.Configure(CreateConfig(maxChunkLength: 200), engine);
+
+        coordinator.OnHotkeyPressed();
+        await idleReached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Single(engine.ReceivedSsml);
+        Assert.Equal(expectedAlert, alertObservedOnIdle);
+        Assert.Equal(expectedAlert, coordinator.ActiveAlert);
+    }
+
+    [Fact]
+    public async Task ActiveAlert_ChunkGranularityAndPreservationRules_BehaveDeterministically()
+    {
+        string twoChunks = new string('a', 180) + "\n\n" + new string('b', 180);
+        var clipboard = new MutableClipboardReader(twoChunks);
+        var outcomes = new Queue<SpeechSynthesisOutcome>();
+        var idleTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var engine = new FakeSpeechEngine(onSpeak: (_, _) => Task.FromResult(outcomes.Dequeue()));
+        var coordinator = new PlaybackCoordinator(clipboard);
+        coordinator.StateChanged += s =>
+        {
+            if (s == PlaybackState.Idle)
+            {
+                idleTcs.TrySetResult();
+            }
+        };
+        coordinator.Configure(CreateConfig(maxChunkLength: 200), engine);
+
+        async Task RunUtteranceAsync(params SpeechSynthesisOutcome[] chunkOutcomes)
+        {
+            foreach (SpeechSynthesisOutcome o in chunkOutcomes)
+            {
+                outcomes.Enqueue(o);
+            }
+
+            idleTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            coordinator.OnHotkeyPressed();
+            await idleTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        // 1. Quota error latches alert.
+        await RunUtteranceAsync(SpeechSynthesisOutcome.QuotaExceeded);
+        Assert.Equal(SpeechAlertKind.QuotaExceeded, coordinator.ActiveAlert);
+
+        // 2. Empty clipboard leaves latch unchanged.
+        clipboard.Text = "   ";
+        coordinator.OnHotkeyPressed();
+        Assert.Equal(SpeechAlertKind.QuotaExceeded, coordinator.ActiveAlert);
+
+        // 3. Generic Failed on chunk 1 preserves existing latch.
+        clipboard.Text = twoChunks;
+        await RunUtteranceAsync(SpeechSynthesisOutcome.Failed);
+        Assert.Equal(SpeechAlertKind.QuotaExceeded, coordinator.ActiveAlert);
+
+        // 4. Cancel on chunk 1 before completion preserves existing latch.
+        await RunUtteranceAsync(SpeechSynthesisOutcome.CanceledByUser);
+        Assert.Equal(SpeechAlertKind.QuotaExceeded, coordinator.ActiveAlert);
+
+        // 5. Chunk 1 Completed -> Chunk 2 Failed clears alert because Chunk 1 proved service works.
+        await RunUtteranceAsync(SpeechSynthesisOutcome.Completed, SpeechSynthesisOutcome.Failed);
+        Assert.Equal(SpeechAlertKind.None, coordinator.ActiveAlert);
+
+        // 6. Chunk 1 Completed -> Chunk 2 QuotaExceeded re-latches alert.
+        await RunUtteranceAsync(SpeechSynthesisOutcome.Completed, SpeechSynthesisOutcome.QuotaExceeded);
+        Assert.Equal(SpeechAlertKind.QuotaExceeded, coordinator.ActiveAlert);
+
+        // 7. Chunk 1 Completed -> Chunk 2 CanceledByUser clears alert.
+        await RunUtteranceAsync(SpeechSynthesisOutcome.Completed, SpeechSynthesisOutcome.CanceledByUser);
+        Assert.Equal(SpeechAlertKind.None, coordinator.ActiveAlert);
+    }
+
+    [Fact]
+    public async Task Configure_ClearsActiveAlertAndIgnoresStaleSessionOutcome()
+    {
+        var clipboard = new StubClipboardReader("Stale test");
+        var speakStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSpeak = new TaskCompletionSource<SpeechSynthesisOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var idleReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var oldEngine = new FakeSpeechEngine(onSpeak: (_, _) =>
+        {
+            speakStarted.TrySetResult();
+            return releaseSpeak.Task;
+        });
+        var newEngine = new FakeSpeechEngine();
+
+        var coordinator = new PlaybackCoordinator(clipboard);
+        coordinator.StateChanged += s =>
+        {
+            if (s == PlaybackState.Idle)
+            {
+                idleReached.TrySetResult();
+            }
+        };
+        coordinator.Configure(CreateConfig(), oldEngine);
+
+        coordinator.OnHotkeyPressed();
+        await speakStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Swap configuration while old session is still completing -> increments _configGeneration and clears alert.
+        coordinator.Configure(CreateConfig(), newEngine);
+        releaseSpeak.TrySetResult(SpeechSynthesisOutcome.QuotaExceeded);
+        await idleReached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(SpeechAlertKind.None, coordinator.ActiveAlert);
+    }
+
+    [Fact]
+    public async Task LastUtteranceCache_ReplaysMultiChunkLocallyWithZeroEngineCalls_AndSupportsInstantStop()
+    {
+        string twoChunks = new string('a', 180) + "\n\n" + new string('b', 180);
+        var clipboard = new MutableClipboardReader(twoChunks);
+        byte[] wav1 = [1, 2, 3, 4];
+        byte[] wav2 = [5, 6, 7, 8];
+        int chunkIndex = 0;
+
+        var engine = new FakeSpeechEngine(onSpeakChunk: (_, _) =>
+        {
+            byte[] wav = Interlocked.Increment(ref chunkIndex) == 1 ? wav1 : wav2;
+            return Task.FromResult(new SpeechChunkResult(SpeechSynthesisOutcome.Completed, wav));
+        });
+
+        var player = new FakeAudioPlayer();
+        var coordinator = new PlaybackCoordinator(clipboard, audioPlayer: player);
+        coordinator.Configure(CreateConfig(maxChunkLength: 200), engine);
+
+        async Task RunAndWaitIdleAsync()
+        {
+            var idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Action<PlaybackState> handler = s => { if (s == PlaybackState.Idle) idle.TrySetResult(); };
+            coordinator.StateChanged += handler;
+            try
+            {
+                coordinator.OnHotkeyPressed();
+                await idle.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            finally
+            {
+                coordinator.StateChanged -= handler;
+            }
+        }
+
+        // 1. First trigger synthesizes both chunks via engine and caches the full utterance.
+        await RunAndWaitIdleAsync();
+        Assert.Equal(2, engine.ReceivedSsml.Count);
+        Assert.Empty(player.PlayedBuffers);
+
+        // 2. Second trigger with identical clipboard replays both chunks locally with 0 engine calls.
+        await RunAndWaitIdleAsync();
+        Assert.Equal(2, engine.ReceivedSsml.Count);
+        Assert.Equal(0, engine.StopCalls);
+        Assert.Equal([wav1, wav2], player.PlayedBuffers);
+
+        // 3. Interrupting cached playback stops local player immediately without calling engine.StopAsync.
+        var playStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var idleAfterStop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        player.OnPlay = async (_, ct) =>
+        {
+            playStarted.TrySetResult();
+            try
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+        };
+
+        coordinator.StateChanged += s => { if (s == PlaybackState.Idle) idleAfterStop.TrySetResult(); };
+        coordinator.OnHotkeyPressed();
+        await playStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(PlaybackState.Speaking, coordinator.State);
+
+        coordinator.OnHotkeyPressed();
+        await idleAfterStop.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(2, engine.ReceivedSsml.Count);
+        Assert.Equal(0, engine.StopCalls);
+    }
+
+    [Fact]
+    public async Task LastUtteranceCache_PreservesCacheOnFailedOrCanceledUtterance_AndDoesNotClearLatchedAlertOnCacheHit()
+    {
+        var clipboard = new MutableClipboardReader("Cached phrase");
+        byte[] wav = [10, 20, 30];
+        var nextResults = new Queue<SpeechChunkResult>();
+        nextResults.Enqueue(new SpeechChunkResult(SpeechSynthesisOutcome.Completed, wav));
+        nextResults.Enqueue(new SpeechChunkResult(SpeechSynthesisOutcome.QuotaExceeded));
+
+        var engine = new FakeSpeechEngine(onSpeakChunk: (_, _) => Task.FromResult(nextResults.Dequeue()));
+        var player = new FakeAudioPlayer();
+        var coordinator = new PlaybackCoordinator(clipboard, audioPlayer: player);
+        coordinator.Configure(CreateConfig(), engine);
+
+        async Task RunAndWaitIdleAsync()
+        {
+            var idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Action<PlaybackState> handler = s => { if (s == PlaybackState.Idle) idle.TrySetResult(); };
+            coordinator.StateChanged += handler;
+            try
+            {
+                coordinator.OnHotkeyPressed();
+                await idle.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            finally
+            {
+                coordinator.StateChanged -= handler;
+            }
+        }
+
+        // 1. Cache utterance A.
+        await RunAndWaitIdleAsync();
+        Assert.Single(engine.ReceivedSsml);
+        Assert.Equal(SpeechAlertKind.None, coordinator.ActiveAlert);
+
+        // 2. Utterance B fails with QuotaExceeded -> latches alert, does NOT evict cached utterance A.
+        clipboard.Text = "Uncached phrase";
+        await RunAndWaitIdleAsync();
+        Assert.Equal(2, engine.ReceivedSsml.Count);
+        Assert.Equal(SpeechAlertKind.QuotaExceeded, coordinator.ActiveAlert);
+
+        // 3. Replaying utterance A hits local cache (0 Azure calls) and keeps QuotaExceeded latched.
+        clipboard.Text = "Cached phrase";
+        await RunAndWaitIdleAsync();
+        Assert.Equal(2, engine.ReceivedSsml.Count);
+        Assert.Single(player.PlayedBuffers);
+        Assert.Equal(SpeechAlertKind.QuotaExceeded, coordinator.ActiveAlert);
+    }
+
+    [Fact]
+    public async Task LastUtteranceCache_ClearsOnConfigureAndOversizedUtterance_AndFallsBackWhenFirstChunkPlayerFails()
+    {
+        var clipboard = new MutableClipboardReader("Small text");
+        byte[] smallWav = [1, 2, 3, 4];
+        byte[] oversizedWav = new byte[64];
+
+        var engine = new FakeSpeechEngine(onSpeakChunk: (ssml, _) =>
+        {
+            byte[] audio = ssml.Contains("Huge", StringComparison.Ordinal) ? oversizedWav : smallWav;
+            return Task.FromResult(new SpeechChunkResult(SpeechSynthesisOutcome.Completed, audio));
+        });
+
+        var player = new FakeAudioPlayer();
+        var coordinator = new PlaybackCoordinator(
+            clipboard,
+            logger: null,
+            audioPlayer: player,
+            beforePrepareHook: null,
+            maxCachedUtteranceBytes: 16);
+        coordinator.Configure(CreateConfig(), engine);
+
+        async Task RunAndWaitIdleAsync()
+        {
+            var idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Action<PlaybackState> handler = s => { if (s == PlaybackState.Idle) idle.TrySetResult(); };
+            coordinator.StateChanged += handler;
+            try
+            {
+                coordinator.OnHotkeyPressed();
+                await idle.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            finally
+            {
+                coordinator.StateChanged -= handler;
+            }
+        }
+
+        // 1. Cache small utterance.
+        await RunAndWaitIdleAsync();
+        Assert.Single(engine.ReceivedSsml);
+
+        // 2. If local playback throws on chunk 0, invalidate cache and fall back to live synthesis.
+        player.OnPlay = (_, _) => throw new InvalidOperationException("Audio device error");
+        await RunAndWaitIdleAsync();
+        Assert.Equal(2, engine.ReceivedSsml.Count);
+
+        // 3. Normal playback re-cached it; now Configure() clears cache.
+        player.OnPlay = null;
+        coordinator.Configure(CreateConfig(), engine);
+        await RunAndWaitIdleAsync();
+        Assert.Equal(3, engine.ReceivedSsml.Count);
+        Assert.Empty(player.PlayedBuffers);
+
+        // 4. Oversized completed utterance is not cached and clears previous cached entry.
+        clipboard.Text = "Huge text";
+        await RunAndWaitIdleAsync();
+        Assert.Equal(4, engine.ReceivedSsml.Count);
+
+        clipboard.Text = "Small text";
+        await RunAndWaitIdleAsync();
+        Assert.Equal(5, engine.ReceivedSsml.Count);
+        Assert.Empty(player.PlayedBuffers);
+    }
+
+    [Fact]
+    public async Task LastUtteranceCache_FinalChunkCompletedRacingUserStop_PreservesPreviousCache()
+    {
+        var clipboard = new MutableClipboardReader("First cached");
+        byte[] wavA = [1, 2, 3, 4];
+        byte[] wavB = [9, 9, 9, 9];
+        var speakBStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSpeakB = new TaskCompletionSource<SpeechChunkResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stopBEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStopB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var engine = new FakeSpeechEngine(
+            onSpeakChunk: (ssml, _) =>
+            {
+                if (ssml.Contains("Second", StringComparison.Ordinal))
+                {
+                    speakBStarted.TrySetResult();
+                    return releaseSpeakB.Task;
+                }
+
+                return Task.FromResult(new SpeechChunkResult(SpeechSynthesisOutcome.Completed, wavA));
+            },
+            onStop: () =>
+            {
+                stopBEntered.TrySetResult();
+                return releaseStopB.Task;
+            });
+
+        var player = new FakeAudioPlayer();
+        var coordinator = new PlaybackCoordinator(clipboard, audioPlayer: player);
+        coordinator.Configure(CreateConfig(), engine);
+
+        async Task RunAndWaitIdleAsync()
+        {
+            var idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Action<PlaybackState> handler = s => { if (s == PlaybackState.Idle) idle.TrySetResult(); };
+            coordinator.StateChanged += handler;
+            try
+            {
+                coordinator.OnHotkeyPressed();
+                await idle.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            finally
+            {
+                coordinator.StateChanged -= handler;
+            }
+        }
+
+        // 1. Populate cache with utterance A.
+        await RunAndWaitIdleAsync();
+        Assert.Single(engine.ReceivedSsml);
+
+        // 2. Start utterance B, press stop, and race Completed result against the stop.
+        clipboard.Text = "Second interrupted";
+        var idleAfterB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Action<PlaybackState> bHandler = s => { if (s == PlaybackState.Idle) idleAfterB.TrySetResult(); };
+        coordinator.StateChanged += bHandler;
+        try
+        {
+            coordinator.OnHotkeyPressed();
+            await speakBStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            coordinator.OnHotkeyPressed();
+            await stopBEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            releaseSpeakB.TrySetResult(new SpeechChunkResult(SpeechSynthesisOutcome.Completed, wavB));
+            releaseStopB.TrySetResult();
+            await idleAfterB.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            coordinator.StateChanged -= bHandler;
+        }
+
+        // 3. Replaying utterance A still hits the preserved cache (0 additional engine calls).
+        clipboard.Text = "First cached";
+        await RunAndWaitIdleAsync();
+        Assert.Equal(2, engine.ReceivedSsml.Count);
+        Assert.Equal([wavA], player.PlayedBuffers);
+    }
+
+    [Fact]
+    public async Task LastUtteranceCache_LaterChunkPlaybackError_InvalidatesCacheWithoutLiveFallback()
+    {
+        string twoChunks = new string('a', 180) + "\n\n" + new string('b', 180);
+        var clipboard = new StubClipboardReader(twoChunks);
+        byte[] wav1 = [1, 2, 3];
+        byte[] wav2 = [4, 5, 6];
+        int synthCount = 0;
+
+        var engine = new FakeSpeechEngine(onSpeakChunk: (_, _) =>
+        {
+            byte[] wav = Interlocked.Increment(ref synthCount) % 2 == 1 ? wav1 : wav2;
+            return Task.FromResult(new SpeechChunkResult(SpeechSynthesisOutcome.Completed, wav));
+        });
+
+        var player = new FakeAudioPlayer();
+        var coordinator = new PlaybackCoordinator(clipboard, audioPlayer: player);
+        coordinator.Configure(CreateConfig(maxChunkLength: 200), engine);
+
+        async Task RunAndWaitIdleAsync()
+        {
+            var idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Action<PlaybackState> handler = s => { if (s == PlaybackState.Idle) idle.TrySetResult(); };
+            coordinator.StateChanged += handler;
+            try
+            {
+                coordinator.OnHotkeyPressed();
+                await idle.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            finally
+            {
+                coordinator.StateChanged -= handler;
+            }
+        }
+
+        // 1. Populate 2-chunk cache.
+        await RunAndWaitIdleAsync();
+        Assert.Equal(2, engine.ReceivedSsml.Count);
+
+        // 2. Cached replay succeeds on chunk 1, throws on chunk 2 -> must invalidate cache and NOT call live engine.
+        int playCalls = 0;
+        player.OnPlay = (buf, _) =>
+        {
+            if (Interlocked.Increment(ref playCalls) == 2)
+            {
+                throw new InvalidOperationException("Chunk 2 playback error");
+            }
+
+            player.PlayedBuffers.Add(buf);
+            return Task.FromResult(true);
+        };
+
+        await RunAndWaitIdleAsync();
+        Assert.Equal(2, engine.ReceivedSsml.Count);
+        Assert.Single(player.PlayedBuffers);
+
+        // 3. Subsequent trigger synthesizes live because cache was invalidated.
+        player.OnPlay = null;
+        await RunAndWaitIdleAsync();
+        Assert.Equal(4, engine.ReceivedSsml.Count);
+    }
+
+    private sealed class FakeAudioPlayer : IAudioPlayer
+    {
+        public Func<byte[], CancellationToken, Task<bool>>? OnPlay { get; set; }
+        public List<byte[]> PlayedBuffers { get; } = [];
+
+        public bool CanPlayWav(byte[] wavData) => wavData.Length > 0;
+
+        public Task<bool> PlayWavAsync(byte[] wavData, CancellationToken cancellationToken)
+        {
+            if (OnPlay is not null)
+            {
+                return OnPlay(wavData, cancellationToken);
+            }
+
+            PlayedBuffers.Add(wavData);
+            return Task.FromResult(true);
+        }
+    }
+
+    private sealed class MutableClipboardReader(string? text) : IClipboardReader
+    {
+        public string? Text { get; set; } = text;
+        public string? TryReadText() => Text;
+    }
+
     private sealed class StubClipboardReader(string? text) : IClipboardReader
     {
         public string? TryReadText() => text;
@@ -321,14 +809,25 @@ public sealed class PlaybackCoordinatorTests
 
     private sealed class FakeSpeechEngine : ISpeechEngine
     {
-        private readonly Func<string, CancellationToken, Task<SpeechSynthesisOutcome>> _onSpeak;
+        private readonly Func<string, CancellationToken, Task<SpeechChunkResult>> _onSpeak;
         private readonly Func<Task> _onStop;
 
         public FakeSpeechEngine(
             Func<string, CancellationToken, Task<SpeechSynthesisOutcome>>? onSpeak = null,
             Func<Task>? onStop = null)
+            : this(
+                onSpeak is null
+                    ? null
+                    : async (ssml, ct) => new SpeechChunkResult(await onSpeak(ssml, ct).ConfigureAwait(false)),
+                onStop)
         {
-            _onSpeak = onSpeak ?? ((_, _) => Task.FromResult(SpeechSynthesisOutcome.Completed));
+        }
+
+        public FakeSpeechEngine(
+            Func<string, CancellationToken, Task<SpeechChunkResult>>? onSpeakChunk,
+            Func<Task>? onStop = null)
+        {
+            _onSpeak = onSpeakChunk ?? ((_, _) => Task.FromResult(new SpeechChunkResult(SpeechSynthesisOutcome.Completed)));
             _onStop = onStop ?? (() => Task.CompletedTask);
         }
 
@@ -341,7 +840,7 @@ public sealed class PlaybackCoordinatorTests
         {
         }
 
-        public Task<SpeechSynthesisOutcome> SpeakSsmlAsync(string ssml, CancellationToken cancellationToken)
+        public Task<SpeechChunkResult> SpeakSsmlAsync(string ssml, CancellationToken cancellationToken)
         {
             lock (ReceivedSsml)
             {

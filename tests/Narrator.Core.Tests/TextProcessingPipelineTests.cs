@@ -26,6 +26,16 @@ public sealed class TextProcessingPipelineTests
         const string input = """
             ## Heading Title
 
+            > Quoted **highlight**
+            > - [x] Completed task item
+            - **Bullet point**: keep -flag and a > b and >50% intact.
+
+            | Column A | Column B |
+            | :--- | ---: |
+            | Value 1 | Value 2 |
+
+            ---
+
             Read [the docs](https://example.com/a_(b)) and [empty link]() and ![diagram alt](https://example.com/pic.png).
             Keep `inline_code`, snake_case_name, \*literal\*, ***bold italic***, **bold**, __also bold__, ~~struck~~, *italic*, and _em_.
             Use SAPI with care.
@@ -40,11 +50,49 @@ public sealed class TextProcessingPipelineTests
         Assert.NotNull(processed);
         Assert.Contains("Heading Title", processed);
         Assert.DoesNotContain("##", processed);
+        Assert.Contains("Quoted highlight", processed);
+        Assert.DoesNotContain("> Quoted", processed);
+        Assert.Contains("Completed task item", processed);
+        Assert.DoesNotContain("[x]", processed);
+        Assert.Contains("Bullet point: keep -flag and a > b and >50% intact.", processed);
+        Assert.DoesNotContain("- **Bullet", processed);
+        Assert.Contains("Column A | Column B", processed);
+        Assert.Contains("Value 1 | Value 2", processed);
+        Assert.DoesNotContain("| :---", processed);
+        Assert.DoesNotContain("---", processed);
         Assert.Contains("Read the docs and empty link and diagram alt.", processed);
         Assert.DoesNotContain("https://example.com", processed);
         Assert.Contains("Keep inline_code, snake_case_name, \\*literal\\*, bold italic, bold, also bold, struck, italic, and em.", processed);
         Assert.Contains("Use S A P I with care.", processed);
         Assert.DoesNotContain("var hidden", processed);
+    }
+
+    [Fact]
+    public void Process_InvisibleFormatChars_StrippedBeforeRulesAndReturnsNullIfOnlyInvisible()
+    {
+        IReadOnlyList<CompiledTextRule> rules = LoadExampleRules();
+
+        Assert.Null(TextProcessingPipeline.Process("\uFEFF\u200B\u00AD\u2060", rules));
+
+        string? processed = TextProcessingPipeline.Process("\uFEFF## Heading\n\u200B- **Item\u00AD**", rules);
+        Assert.Equal("Heading\nItem", processed);
+    }
+
+    [Fact]
+    public void Process_DefaultMarkdownRules_PreserveLiteralPipesAndHandleWhitespaceHeavyInputWithoutTimeout()
+    {
+        IReadOnlyList<CompiledTextRule> rules = LoadExampleRules();
+        var logger = new RecordingLogger();
+
+        const string pipeEdgeCases = "\\| literal \\|\n|x| > |y|\n| a \\|";
+        string? processedPipes = TextProcessingPipeline.Process(pipeEdgeCases, rules, logger);
+        Assert.Equal(pipeEdgeCases, processedPipes);
+        Assert.Empty(logger.Warnings);
+
+        string whitespaceHeavy = "| " + new string(' ', 50_000) + "x\n" + new string(' ', 50_000) + "y";
+        string? processedWhitespace = TextProcessingPipeline.Process(whitespaceHeavy, rules, logger);
+        Assert.Equal("| x\ny", processedWhitespace);
+        Assert.Empty(logger.Warnings);
     }
 
     [Fact]

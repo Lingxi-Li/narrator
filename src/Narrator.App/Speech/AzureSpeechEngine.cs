@@ -10,7 +10,11 @@ namespace Narrator.App.Speech;
 internal readonly record struct SynthesizerCallResult(
     bool Completed,
     bool Canceled,
-    string? CancellationSummary);
+    string? CancellationSummary,
+    CancellationReason? CancellationReason = null,
+    CancellationErrorCode? ErrorCode = null,
+    string? ErrorDetails = null,
+    byte[]? AudioData = null);
 
 internal interface ISpeechSynthesizerAdapter : IDisposable
 {
@@ -76,14 +80,24 @@ internal sealed class AzureSpeechSynthesizerAdapter : ISpeechSynthesizerAdapter
         using SpeechSynthesisResult result = await _synthesizer.SpeakSsmlAsync(ssml).ConfigureAwait(false);
         if (result.Reason == ResultReason.SynthesizingAudioCompleted)
         {
-            return new SynthesizerCallResult(Completed: true, Canceled: false, CancellationSummary: null);
+            byte[] audioData = result.AudioData;
+            byte[]? captured = audioData.Length > 0 && audioData.LongLength <= PlaybackCoordinator.DefaultMaxCachedUtteranceBytes
+                ? audioData
+                : null;
+            return new SynthesizerCallResult(Completed: true, Canceled: false, CancellationSummary: null, AudioData: captured);
         }
 
         if (result.Reason == ResultReason.Canceled)
         {
             SpeechSynthesisCancellationDetails details = SpeechSynthesisCancellationDetails.FromResult(result);
             string summary = $"Reason={details.Reason}, ErrorCode={details.ErrorCode}, Details={details.ErrorDetails}";
-            return new SynthesizerCallResult(Completed: false, Canceled: true, CancellationSummary: summary);
+            return new SynthesizerCallResult(
+                Completed: false,
+                Canceled: true,
+                CancellationSummary: summary,
+                CancellationReason: details.Reason,
+                ErrorCode: details.ErrorCode,
+                ErrorDetails: details.ErrorDetails);
         }
 
         return new SynthesizerCallResult(
@@ -168,6 +182,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
     private int _idleReconnectsWithoutSpeech;
     private bool _disposed;
     private bool _synthesizerNeedsReset;
+    private bool _backgroundReconnectSuppressed;
     private bool _inSpeakCall;
     private bool _stopDispatchedInGeneration;
     private bool _disconnectedDuringSpeak;
@@ -220,7 +235,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
 
         lock (_sync)
         {
-            if (_disposed || _inSpeakCall)
+            if (_disposed || _inSpeakCall || _backgroundReconnectSuppressed)
             {
                 return;
             }
@@ -255,7 +270,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
         CancelDelayCts(previousDelayCts);
     }
 
-    public async Task<SpeechSynthesisOutcome> SpeakSsmlAsync(string ssml, CancellationToken cancellationToken)
+    public async Task<SpeechChunkResult> SpeakSsmlAsync(string ssml, CancellationToken cancellationToken)
     {
         ISpeechSynthesizerAdapter? adapterToDisposeBeforeStart = null;
         CancellationTokenSource? delayCtsToCancel = null;
@@ -268,7 +283,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
         {
             if (_disposed || cancellationToken.IsCancellationRequested)
             {
-                return SpeechSynthesisOutcome.CanceledByUser;
+                return new SpeechChunkResult(SpeechSynthesisOutcome.CanceledByUser);
             }
 
             delayCtsToCancel = DetachReconnectDelayCtsLocked();
@@ -318,7 +333,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
                         canceled = _disposed || cancellationToken.IsCancellationRequested || (_stopRequested && generation == _activeGeneration);
                     }
 
-                    return canceled ? SpeechSynthesisOutcome.CanceledByUser : SpeechSynthesisOutcome.Failed;
+                    return new SpeechChunkResult(canceled ? SpeechSynthesisOutcome.CanceledByUser : SpeechSynthesisOutcome.Failed);
                 }
             }
 
@@ -392,7 +407,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
                         || cancellationToken.IsCancellationRequested
                         || _stopRequested)
                     {
-                        return SpeechSynthesisOutcome.CanceledByUser;
+                        return new SpeechChunkResult(SpeechSynthesisOutcome.CanceledByUser);
                     }
 
                     // Initiate SDK synthesis under _sdkStartLock -> _sync so neither a delayed
@@ -405,7 +420,15 @@ public sealed class AzureSpeechEngine : ISpeechEngine
             SynthesizerCallResult result = await speakTask.ConfigureAwait(false);
             if (result.Completed)
             {
-                return SpeechSynthesisOutcome.Completed;
+                lock (_sync)
+                {
+                    if (generation == _activeGeneration)
+                    {
+                        _backgroundReconnectSuppressed = false;
+                    }
+                }
+
+                return new SpeechChunkResult(SpeechSynthesisOutcome.Completed, result.AudioData);
             }
 
             bool stopWasRequested;
@@ -416,23 +439,32 @@ public sealed class AzureSpeechEngine : ISpeechEngine
 
             if (result.Canceled && (cancellationToken.IsCancellationRequested || stopWasRequested))
             {
-                return SpeechSynthesisOutcome.CanceledByUser;
+                return new SpeechChunkResult(SpeechSynthesisOutcome.CanceledByUser);
             }
 
-            _logger.Error($"Azure Speech synthesis failed: {result.CancellationSummary ?? "Unknown error"}");
+            SpeechSynthesisOutcome outcome = ClassifyFailure(result);
+            _logger.Error($"Azure Speech synthesis failed ({outcome}): {result.CancellationSummary ?? "Unknown error"}");
+
+            CancellationTokenSource? delayCtsToCancelOnLatch = null;
             lock (_sync)
             {
                 if (generation == _activeGeneration)
                 {
                     _synthesizerNeedsReset = true;
+                    if (ShouldSuppressBackgroundReconnect(outcome))
+                    {
+                        _backgroundReconnectSuppressed = true;
+                        delayCtsToCancelOnLatch = DetachReconnectDelayCtsLocked();
+                    }
                 }
             }
 
-            return SpeechSynthesisOutcome.Failed;
+            CancelDelayCts(delayCtsToCancelOnLatch);
+            return new SpeechChunkResult(outcome);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            return SpeechSynthesisOutcome.CanceledByUser;
+            return new SpeechChunkResult(SpeechSynthesisOutcome.CanceledByUser);
         }
         catch (Exception ex)
         {
@@ -448,11 +480,11 @@ public sealed class AzureSpeechEngine : ISpeechEngine
 
             if (cancellationToken.IsCancellationRequested || stopWasRequested)
             {
-                return SpeechSynthesisOutcome.CanceledByUser;
+                return new SpeechChunkResult(SpeechSynthesisOutcome.CanceledByUser);
             }
 
             _logger.Error("Azure Speech synthesis threw an exception.", ex);
-            return SpeechSynthesisOutcome.Failed;
+            return new SpeechChunkResult(SpeechSynthesisOutcome.Failed);
         }
         finally
         {
@@ -675,7 +707,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
                 goto Finish;
             }
 
-            if (!_hasConnectedBefore)
+            if (!_hasConnectedBefore || _backgroundReconnectSuppressed)
             {
                 goto Finish;
             }
@@ -716,7 +748,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
 
     private CancellationTokenSource? SchedulePreconnectLocked(TimeSpan delay, bool isIdleReconnect)
     {
-        if (_disposed || _inSpeakCall)
+        if (_disposed || _inSpeakCall || _backgroundReconnectSuppressed)
         {
             return null;
         }
@@ -749,7 +781,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
 
             lock (_sync)
             {
-                if (_disposed || _inSpeakCall || delayCts.IsCancellationRequested)
+                if (_disposed || _inSpeakCall || _backgroundReconnectSuppressed || delayCts.IsCancellationRequested)
                 {
                     return;
                 }
@@ -787,6 +819,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
                 {
                     if (_disposed
                         || _inSpeakCall
+                        || _backgroundReconnectSuppressed
                         || delayCts.IsCancellationRequested
                         || !ReferenceEquals(adapter, _synthesizer)
                         || _connectionState != ConnectionState.Disconnected)
@@ -871,7 +904,11 @@ public sealed class AzureSpeechEngine : ISpeechEngine
                 shouldCompleteTcs = true;
             }
 
-            if (_disposed || _inSpeakCall || currentDelayCts.IsCancellationRequested || !ReferenceEquals(adapter, _synthesizer))
+            if (_disposed
+                || _inSpeakCall
+                || _backgroundReconnectSuppressed
+                || currentDelayCts.IsCancellationRequested
+                || !ReferenceEquals(adapter, _synthesizer))
             {
                 goto Finish;
             }
@@ -1041,6 +1078,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
                         _synthesizerNeedsReset = false;
                     }
                     else if (!_disposed
+                        && !_backgroundReconnectSuppressed
                         && shouldRewarm
                         && _synthesizer is not null
                         && _connectionState == ConnectionState.Disconnected)
@@ -1068,6 +1106,68 @@ public sealed class AzureSpeechEngine : ISpeechEngine
 
         CancelDelayCts(previousDelayCts);
         DisposeAdapterSafe(faultedToDispose);
+    }
+
+    internal static SpeechSynthesisOutcome ClassifyFailure(SynthesizerCallResult result)
+    {
+        if (result.CancellationReason != CancellationReason.Error)
+        {
+            return SpeechSynthesisOutcome.Failed;
+        }
+
+        if (result.ErrorCode == CancellationErrorCode.Forbidden)
+        {
+            return SpeechSynthesisOutcome.QuotaExceeded;
+        }
+
+        if (IsExplicitQuotaExhaustionDetails(result.ErrorDetails))
+        {
+            return SpeechSynthesisOutcome.QuotaExceeded;
+        }
+
+        if (result.ErrorCode == CancellationErrorCode.AuthenticationFailure)
+        {
+            if (result.ErrorDetails is not null
+                && result.ErrorDetails.Contains("(403)", StringComparison.Ordinal))
+            {
+                return SpeechSynthesisOutcome.QuotaOrAccessDenied;
+            }
+
+            return SpeechSynthesisOutcome.AuthenticationError;
+        }
+
+        if (result.ErrorCode == CancellationErrorCode.TooManyRequests)
+        {
+            return SpeechSynthesisOutcome.RateOrQuotaLimited;
+        }
+
+        return SpeechSynthesisOutcome.Failed;
+    }
+
+    private static bool IsExplicitQuotaExhaustionDetails(string? details)
+    {
+        if (string.IsNullOrWhiteSpace(details))
+        {
+            return false;
+        }
+
+        // Exclude concurrency-limit messages so they map to RateOrQuotaLimited/Failed rather than monthly quota exhaustion.
+        if (details.Contains("concurrent", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return details.Contains("out of call volume quota", StringComparison.OrdinalIgnoreCase)
+            || details.Contains("ran out of quota", StringComparison.OrdinalIgnoreCase)
+            || details.Contains("quota exceeded", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool ShouldSuppressBackgroundReconnect(SpeechSynthesisOutcome outcome)
+    {
+        return outcome is SpeechSynthesisOutcome.QuotaExceeded
+            or SpeechSynthesisOutcome.QuotaOrAccessDenied
+            or SpeechSynthesisOutcome.AuthenticationError
+            or SpeechSynthesisOutcome.RateOrQuotaLimited;
     }
 
     private void DisposeAdapterSafe(ISpeechSynthesizerAdapter? adapter)

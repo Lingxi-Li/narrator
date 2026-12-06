@@ -1,3 +1,4 @@
+using Narrator.App.Audio;
 using Narrator.App.Clipboard;
 using Narrator.App.Hotkey;
 using Narrator.App.Speech;
@@ -29,6 +30,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
     private readonly ToolStripMenuItem _exitMenuItem;
     private readonly Icon _trayIcon;
     private readonly Icon _speakingTrayIcon;
+    private readonly Icon _errorTrayIcon;
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private readonly CancellationTokenSource _shutdownCts = new();
 
@@ -46,7 +48,8 @@ public sealed class NarratorApplicationContext : ApplicationContext
             static (cfg, log) => new AzureSpeechEngine(cfg, log),
             DefaultReloadStopTimeout,
             DefaultExitTotalTimeout,
-            showTrayIcon: true)
+            showTrayIcon: true,
+            audioPlayer: new WinMmAudioPlayer(logger))
     {
     }
 
@@ -59,7 +62,8 @@ public sealed class NarratorApplicationContext : ApplicationContext
         TimeSpan reloadStopTimeout,
         TimeSpan exitTotalTimeout,
         bool showTrayIcon = false,
-        Action? beforePrepareHook = null)
+        Action? beforePrepareHook = null,
+        IAudioPlayer? audioPlayer = null)
     {
         _configPath = configPath ?? throw new ArgumentNullException(nameof(configPath));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -74,6 +78,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
         {
             _trayIcon = TrayIconFactory.CreateDefaultIcon();
             _speakingTrayIcon = TrayIconFactory.CreateSpeakingIcon();
+            _errorTrayIcon = TrayIconFactory.CreateErrorIcon();
             _reloadMenuItem = new ToolStripMenuItem("Reload configuration", null, OnReloadClicked);
             _exitMenuItem = new ToolStripMenuItem("Exit", null, OnExitClicked);
 
@@ -91,11 +96,11 @@ public sealed class NarratorApplicationContext : ApplicationContext
 
             _hotkeyWindow.HotkeyPressed += OnHotkeyPressed;
 
-            _coordinator = new PlaybackCoordinator(clipboardReader, _logger, beforePrepareHook);
+            _coordinator = new PlaybackCoordinator(clipboardReader, _logger, audioPlayer, beforePrepareHook);
             _coordinator.StateChanged += OnPlaybackStateChanged;
 
             LoadInitialConfiguration();
-            UpdateTooltipOnUiThread();
+            UpdateTrayStatusOnUiThread();
         }
         catch
         {
@@ -106,9 +111,11 @@ public sealed class NarratorApplicationContext : ApplicationContext
 
     internal string CurrentTooltip => _notifyIcon.Text;
     internal bool IsSpeakingIconActive => ReferenceEquals(_notifyIcon.Icon, _speakingTrayIcon);
+    internal bool IsErrorIconActive => ReferenceEquals(_notifyIcon.Icon, _errorTrayIcon);
     internal AppConfig? ActiveConfig => _activeConfig;
     internal ISpeechEngine? ActiveEngine => _activeEngine;
     internal PlaybackState PlaybackState => _coordinator.State;
+    internal SpeechAlertKind ActiveAlert => _coordinator.ActiveAlert;
 
     private void LoadInitialConfiguration()
     {
@@ -172,7 +179,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
 
     private void OnPlaybackStateChanged(PlaybackState _)
     {
-        PostToUiThread(UpdateTooltipOnUiThread);
+        PostToUiThread(UpdateTrayStatusOnUiThread);
     }
 
     private async void OnReloadClicked(object? sender, EventArgs e)
@@ -319,7 +326,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
             if (!_isExiting && !_disposed)
             {
                 SetReloadMenuEnabledOnUiThread(true);
-                UpdateTooltipOnUiThread();
+                UpdateTrayStatusOnUiThread();
             }
 
             _lifecycleGate.Release();
@@ -424,6 +431,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
             _contextMenu.Dispose();
             _trayIcon.Dispose();
             _speakingTrayIcon.Dispose();
+            _errorTrayIcon.Dispose();
         }
 
         ExitThread();
@@ -458,6 +466,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
             _exitMenuItem?.Dispose();
             _trayIcon?.Dispose();
             _speakingTrayIcon?.Dispose();
+            _errorTrayIcon?.Dispose();
             _disposed = true;
         }
 
@@ -505,36 +514,56 @@ public sealed class NarratorApplicationContext : ApplicationContext
         _reloadMenuItem.Enabled = enabled;
     }
 
-    private void UpdateTooltipOnUiThread()
+    private void UpdateTrayStatusOnUiThread()
     {
         if (_disposed)
         {
             return;
         }
 
-        bool isSpeaking = _coordinator.State is PlaybackState.Preparing or PlaybackState.Speaking;
-        Icon targetIcon = isSpeaking ? _speakingTrayIcon : _trayIcon;
-        if (!ReferenceEquals(_notifyIcon.Icon, targetIcon))
-        {
-            _notifyIcon.Icon = targetIcon;
-        }
+        PlaybackState state = _coordinator.State;
+        SpeechAlertKind alert = _coordinator.ActiveAlert;
+        bool isSpeaking = state is PlaybackState.Preparing or PlaybackState.Speaking;
 
+        Icon targetIcon;
         string statusText;
+
         if (_activeConfig is null)
         {
+            targetIcon = _errorTrayIcon;
             statusText = "Narrator - Config error";
         }
         else if (!_hotkeyWindow.IsRegistered)
         {
+            targetIcon = _errorTrayIcon;
             statusText = "Narrator - Hotkey error";
         }
         else if (isSpeaking)
         {
+            targetIcon = _speakingTrayIcon;
             statusText = "Narrator - Speaking";
+        }
+        else if (alert != SpeechAlertKind.None)
+        {
+            targetIcon = _errorTrayIcon;
+            statusText = alert switch
+            {
+                SpeechAlertKind.QuotaExceeded => "Narrator - Quota exceeded",
+                SpeechAlertKind.QuotaOrAccessDenied => "Narrator - Quota or access error",
+                SpeechAlertKind.AuthenticationError => "Narrator - Auth error",
+                SpeechAlertKind.RateOrQuotaLimited => "Narrator - Rate or quota limit",
+                _ => "Narrator",
+            };
         }
         else
         {
+            targetIcon = _trayIcon;
             statusText = "Narrator";
+        }
+
+        if (!ReferenceEquals(_notifyIcon.Icon, targetIcon))
+        {
+            _notifyIcon.Icon = targetIcon;
         }
 
         _notifyIcon.Text = TruncateTooltip(statusText);

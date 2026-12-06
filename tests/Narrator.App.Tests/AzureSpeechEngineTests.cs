@@ -1,3 +1,4 @@
+using Microsoft.CognitiveServices.Speech;
 using Narrator.App.Speech;
 using Narrator.Core.Config;
 using Narrator.Core.Diagnostics;
@@ -24,9 +25,10 @@ public sealed class AzureSpeechEngineTests
         using var cts = new CancellationTokenSource();
         cts.Cancel();
 
-        SpeechSynthesisOutcome outcome = await engine.SpeakSsmlAsync("<speak/>", cts.Token);
+        SpeechChunkResult result = await engine.SpeakSsmlAsync("<speak/>", cts.Token);
 
-        Assert.Equal(SpeechSynthesisOutcome.CanceledByUser, outcome);
+        Assert.Equal(SpeechSynthesisOutcome.CanceledByUser, result.Outcome);
+        Assert.Null(result.AudioData);
         Assert.Equal(0, speakCalls);
     }
 
@@ -52,9 +54,10 @@ public sealed class AzureSpeechEngineTests
             NullAppLogger.Instance,
             beforeStartHook: () => cts.Cancel());
 
-        SpeechSynthesisOutcome outcome = await engine.SpeakSsmlAsync("<speak/>", cts.Token);
+        SpeechChunkResult result = await engine.SpeakSsmlAsync("<speak/>", cts.Token);
 
-        Assert.Equal(SpeechSynthesisOutcome.CanceledByUser, outcome);
+        Assert.Equal(SpeechSynthesisOutcome.CanceledByUser, result.Outcome);
+        Assert.Null(result.AudioData);
         Assert.Equal(0, speakCalls);
         Assert.Equal(0, stopCalls);
     }
@@ -82,7 +85,7 @@ public sealed class AzureSpeechEngineTests
             NullAppLogger.Instance);
 
         using var cts = new CancellationTokenSource();
-        Task<SpeechSynthesisOutcome> speakTask = engine.SpeakSsmlAsync("<speak/>", cts.Token);
+        Task<SpeechChunkResult> speakTask = engine.SpeakSsmlAsync("<speak/>", cts.Token);
         await speakStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         // Trigger both cancellation token and explicit StopAsync concurrently; must coalesce to one SDK stop.
@@ -97,10 +100,10 @@ public sealed class AzureSpeechEngineTests
         Assert.False(speakTask.IsCompleted);
 
         finishStop.TrySetResult();
-        SpeechSynthesisOutcome outcome = await speakTask.WaitAsync(TimeSpan.FromSeconds(5));
+        SpeechChunkResult result = await speakTask.WaitAsync(TimeSpan.FromSeconds(5));
         await explicitStop.WaitAsync(TimeSpan.FromSeconds(5));
 
-        Assert.Equal(SpeechSynthesisOutcome.CanceledByUser, outcome);
+        Assert.Equal(SpeechSynthesisOutcome.CanceledByUser, result.Outcome);
         Assert.Equal(1, Volatile.Read(ref stopCalls));
     }
 
@@ -109,6 +112,7 @@ public sealed class AzureSpeechEngineTests
     {
         var createdAdapters = new List<FakeSynthesizerAdapter>();
         int callCount = 0;
+        byte[] expectedWav = [1, 2, 3, 4];
 
         using var engine = new AzureSpeechEngine(
             () =>
@@ -120,20 +124,22 @@ public sealed class AzureSpeechEngineTests
                         return Task.FromResult(
                             n == 1
                                 ? new SynthesizerCallResult(Completed: false, Canceled: true, CancellationSummary: "AuthFailure")
-                                : new SynthesizerCallResult(Completed: true, Canceled: false, CancellationSummary: null));
+                                : new SynthesizerCallResult(Completed: true, Canceled: false, CancellationSummary: null, AudioData: expectedWav));
                     });
                 createdAdapters.Add(adapter);
                 return adapter;
             },
             NullAppLogger.Instance);
 
-        SpeechSynthesisOutcome first = await engine.SpeakSsmlAsync("<speak>1</speak>", CancellationToken.None);
-        Assert.Equal(SpeechSynthesisOutcome.Failed, first);
+        SpeechChunkResult first = await engine.SpeakSsmlAsync("<speak>1</speak>", CancellationToken.None);
+        Assert.Equal(SpeechSynthesisOutcome.Failed, first.Outcome);
+        Assert.Null(first.AudioData);
         Assert.Single(createdAdapters);
         Assert.True(createdAdapters[0].Disposed, "Faulted synthesizer should be disposed immediately after drain.");
 
-        SpeechSynthesisOutcome second = await engine.SpeakSsmlAsync("<speak>2</speak>", CancellationToken.None);
-        Assert.Equal(SpeechSynthesisOutcome.Completed, second);
+        SpeechChunkResult second = await engine.SpeakSsmlAsync("<speak>2</speak>", CancellationToken.None);
+        Assert.Equal(SpeechSynthesisOutcome.Completed, second.Outcome);
+        Assert.Same(expectedWav, second.AudioData);
         Assert.Equal(2, createdAdapters.Count);
         Assert.False(createdAdapters[1].Disposed);
     }
@@ -194,16 +200,16 @@ public sealed class AzureSpeechEngineTests
         engine.Preconnect();
         await openCalled.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-        Task<SpeechSynthesisOutcome> speakTask = engine.SpeakSsmlAsync("<speak/>", CancellationToken.None);
+        Task<SpeechChunkResult> speakTask = engine.SpeakSsmlAsync("<speak/>", CancellationToken.None);
 
         // Speak must wait while the background handshake is still in progress rather than restarting it.
         await Task.Delay(60);
         Assert.False(speakCalled.Task.IsCompleted);
 
         adapter!.RaiseConnected();
-        SpeechSynthesisOutcome outcome = await speakTask.WaitAsync(TimeSpan.FromSeconds(5));
+        SpeechChunkResult result = await speakTask.WaitAsync(TimeSpan.FromSeconds(5));
 
-        Assert.Equal(SpeechSynthesisOutcome.Completed, outcome);
+        Assert.Equal(SpeechSynthesisOutcome.Completed, result.Outcome);
         Assert.True(speakCalled.Task.IsCompleted);
     }
 
@@ -228,10 +234,10 @@ public sealed class AzureSpeechEngineTests
         await openCalled.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         // Never raise Connected (simulates auth failure or network drop during pre-connect).
-        SpeechSynthesisOutcome outcome = await engine.SpeakSsmlAsync("<speak/>", CancellationToken.None)
+        SpeechChunkResult result = await engine.SpeakSsmlAsync("<speak/>", CancellationToken.None)
             .WaitAsync(TimeSpan.FromSeconds(5));
 
-        Assert.Equal(SpeechSynthesisOutcome.Completed, outcome);
+        Assert.Equal(SpeechSynthesisOutcome.Completed, result.Outcome);
         Assert.Equal(1, Volatile.Read(ref speakCalls));
     }
 
@@ -256,13 +262,13 @@ public sealed class AzureSpeechEngineTests
         await openCalled.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         using var cts = new CancellationTokenSource();
-        Task<SpeechSynthesisOutcome> speakTask = engine.SpeakSsmlAsync("<speak/>", cts.Token);
+        Task<SpeechChunkResult> speakTask = engine.SpeakSsmlAsync("<speak/>", cts.Token);
         await Task.Delay(40);
         cts.Cancel();
 
-        SpeechSynthesisOutcome outcome = await speakTask.WaitAsync(TimeSpan.FromSeconds(2));
+        SpeechChunkResult result = await speakTask.WaitAsync(TimeSpan.FromSeconds(2));
 
-        Assert.Equal(SpeechSynthesisOutcome.CanceledByUser, outcome);
+        Assert.Equal(SpeechSynthesisOutcome.CanceledByUser, result.Outcome);
         Assert.Equal(0, Volatile.Read(ref speakCalls));
     }
 
@@ -304,12 +310,12 @@ public sealed class AzureSpeechEngineTests
             NullAppLogger.Instance);
 
         using var cts = new CancellationTokenSource();
-        Task<SpeechSynthesisOutcome> speakTask = engine.SpeakSsmlAsync("<speak/>", cts.Token);
+        Task<SpeechChunkResult> speakTask = engine.SpeakSsmlAsync("<speak/>", cts.Token);
         await speakStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         cts.Cancel();
-        SpeechSynthesisOutcome outcome = await speakTask.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal(SpeechSynthesisOutcome.CanceledByUser, outcome);
+        SpeechChunkResult result = await speakTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(SpeechSynthesisOutcome.CanceledByUser, result.Outcome);
 
         // Background re-warm should run automatically after stop drains.
         await postStopPreconnectCalled.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -410,7 +416,7 @@ public sealed class AzureSpeechEngineTests
             },
             NullAppLogger.Instance);
 
-        Task<SpeechSynthesisOutcome> speakTask = engine.SpeakSsmlAsync("<speak/>", CancellationToken.None);
+        Task<SpeechChunkResult> speakTask = engine.SpeakSsmlAsync("<speak/>", CancellationToken.None);
         await speakStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         // Stop races a Completed result and disconnects the socket while _inSpeakCall is true.
@@ -419,10 +425,10 @@ public sealed class AzureSpeechEngineTests
         finishSpeak.TrySetResult(new SynthesizerCallResult(Completed: true, Canceled: false, CancellationSummary: null));
         releaseStop.TrySetResult();
 
-        SpeechSynthesisOutcome outcome = await speakTask.WaitAsync(TimeSpan.FromSeconds(5));
+        SpeechChunkResult result = await speakTask.WaitAsync(TimeSpan.FromSeconds(5));
         await stopTask.WaitAsync(TimeSpan.FromSeconds(5));
 
-        Assert.Equal(SpeechSynthesisOutcome.Completed, outcome);
+        Assert.Equal(SpeechSynthesisOutcome.Completed, result.Outcome);
         await rewarmed.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(1, Volatile.Read(ref openCalls));
     }
@@ -456,7 +462,7 @@ public sealed class AzureSpeechEngineTests
         await preconnectReachedHook.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         // Foreground synthesis starts while background pre-connect is paused right before SDK open.
-        Task<SpeechSynthesisOutcome> speakTask = engine.SpeakSsmlAsync("<speak/>", CancellationToken.None);
+        Task<SpeechChunkResult> speakTask = engine.SpeakSsmlAsync("<speak/>", CancellationToken.None);
         await speakStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         // Release the delayed background pre-connect; it must observe active foreground synthesis and skip OpenConnection.
@@ -465,7 +471,7 @@ public sealed class AzureSpeechEngineTests
         Assert.Equal(0, Volatile.Read(ref openCalls));
 
         releaseSpeak.TrySetResult(new SynthesizerCallResult(Completed: true, Canceled: false, CancellationSummary: null));
-        Assert.Equal(SpeechSynthesisOutcome.Completed, await speakTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(SpeechSynthesisOutcome.Completed, (await speakTask.WaitAsync(TimeSpan.FromSeconds(5))).Outcome);
         Assert.Equal(0, Volatile.Read(ref openCalls));
     }
 
@@ -614,6 +620,206 @@ public sealed class AzureSpeechEngineTests
         Assert.False(disposedDuringOpen);
     }
 
+    [Theory]
+    [InlineData(CancellationReason.Error, CancellationErrorCode.Forbidden, "Any details", SpeechSynthesisOutcome.QuotaExceeded)]
+    [InlineData(CancellationReason.Error, CancellationErrorCode.BadRequest, "Connection was closed by the remote host. Error code: 1007. Error details: Quota exceeded", SpeechSynthesisOutcome.QuotaExceeded)]
+    [InlineData(CancellationReason.Error, CancellationErrorCode.ConnectionFailure, "Connection was closed by the remote host. Error code: 1008. Error details: Out of call volume quota for F0", SpeechSynthesisOutcome.QuotaExceeded)]
+    [InlineData(CancellationReason.Error, CancellationErrorCode.AuthenticationFailure, "WebSocket upgrade failed: Authentication error (403). Please check subscription information and region name.", SpeechSynthesisOutcome.QuotaOrAccessDenied)]
+    [InlineData(CancellationReason.Error, CancellationErrorCode.AuthenticationFailure, "WebSocket upgrade failed: Authentication error (401). Please check subscription information and region name.", SpeechSynthesisOutcome.AuthenticationError)]
+    [InlineData(CancellationReason.Error, CancellationErrorCode.TooManyRequests, "WebSocket upgrade failed: Too many requests (429).", SpeechSynthesisOutcome.RateOrQuotaLimited)]
+    [InlineData(CancellationReason.Error, CancellationErrorCode.TooManyRequests, "The request is throttled because you have exceeded the concurrent request quota websocket error code: 4429", SpeechSynthesisOutcome.RateOrQuotaLimited)]
+    [InlineData(CancellationReason.Error, CancellationErrorCode.BadRequest, "Connection was closed by the remote host. Error code: 1007. Error details: Payload too large", SpeechSynthesisOutcome.Failed)]
+    [InlineData(CancellationReason.Error, CancellationErrorCode.ServiceTimeout, "Timeout while synthesizing.", SpeechSynthesisOutcome.Failed)]
+    [InlineData(CancellationReason.Error, CancellationErrorCode.ServiceUnavailable, "Service unavailable (503).", SpeechSynthesisOutcome.Failed)]
+    [InlineData(CancellationReason.Error, CancellationErrorCode.ConnectionFailure, "Connection failed (no connection to the remote host).", SpeechSynthesisOutcome.Failed)]
+    [InlineData(CancellationReason.CancelledByUser, CancellationErrorCode.Forbidden, "Quota exceeded", SpeechSynthesisOutcome.Failed)]
+    public void ClassifyFailure_MapsStructuredSdkDetailsDeterministically(
+        CancellationReason reason,
+        CancellationErrorCode errorCode,
+        string errorDetails,
+        SpeechSynthesisOutcome expected)
+    {
+        var callResult = new SynthesizerCallResult(
+            Completed: false,
+            Canceled: true,
+            CancellationSummary: errorDetails,
+            CancellationReason: reason,
+            ErrorCode: errorCode,
+            ErrorDetails: errorDetails);
+
+        SpeechSynthesisOutcome actual = AzureSpeechEngine.ClassifyFailure(callResult);
+
+        Assert.Equal(expected, actual);
+    }
+
+    [Fact]
+    public async Task BackgroundReconnect_SuppressedAfterQuotaOrAuthAlert_AndResumesAfterCompleted()
+    {
+        var outcomes = new Queue<SynthesizerCallResult>();
+        outcomes.Enqueue(new SynthesizerCallResult(
+            Completed: false,
+            Canceled: true,
+            CancellationSummary: "HTTP 403",
+            CancellationReason: CancellationReason.Error,
+            ErrorCode: CancellationErrorCode.AuthenticationFailure,
+            ErrorDetails: "WebSocket upgrade failed: Authentication error (403)."));
+        outcomes.Enqueue(new SynthesizerCallResult(Completed: true, Canceled: false, CancellationSummary: null));
+
+        var createdAdapters = new List<FakeSynthesizerAdapter>();
+        var reconnectAfterSuccess = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int openCalls = 0;
+
+        using var engine = new AzureSpeechEngine(
+            () =>
+            {
+                var adapter = new FakeSynthesizerAdapter(
+                    onOpenConnection: () =>
+                    {
+                        Interlocked.Increment(ref openCalls);
+                        reconnectAfterSuccess.TrySetResult();
+                    },
+                    onSpeak: _ => Task.FromResult(outcomes.Dequeue()));
+                createdAdapters.Add(adapter);
+                return adapter;
+            },
+            NullAppLogger.Instance,
+            idleReconnectBaseDelay: TimeSpan.FromMilliseconds(15));
+
+        // 1. First synthesis fails with HTTP 403 -> classified as QuotaOrAccessDenied and suppresses background reconnect.
+        SpeechChunkResult first = await engine.SpeakSsmlAsync("<speak>1</speak>", CancellationToken.None);
+        Assert.Equal(SpeechSynthesisOutcome.QuotaOrAccessDenied, first.Outcome);
+        Assert.Single(createdAdapters);
+        Assert.True(createdAdapters[0].Disposed);
+
+        // Explicit Preconnect while suppressed must not open any connection or recreate adapter.
+        engine.Preconnect();
+        await Task.Delay(60);
+        Assert.Equal(0, Volatile.Read(ref openCalls));
+        Assert.Single(createdAdapters);
+
+        // 2. Manual retry canceled before SDK start must keep suppression intact.
+        using (var canceledCts = new CancellationTokenSource())
+        {
+            canceledCts.Cancel();
+            SpeechChunkResult canceled = await engine.SpeakSsmlAsync("<speak>cancel</speak>", canceledCts.Token);
+            Assert.Equal(SpeechSynthesisOutcome.CanceledByUser, canceled.Outcome);
+        }
+
+        engine.Preconnect();
+        await Task.Delay(60);
+        Assert.Equal(0, Volatile.Read(ref openCalls));
+
+        // 3. Subsequent manual retry succeeds -> clears suppression and re-enables background preconnect/reconnect.
+        SpeechChunkResult second = await engine.SpeakSsmlAsync("<speak>2</speak>", CancellationToken.None);
+        Assert.Equal(SpeechSynthesisOutcome.Completed, second.Outcome);
+        Assert.Equal(2, createdAdapters.Count);
+
+        // Idle disconnect on the recovered adapter now triggers automatic background reconnect again.
+        createdAdapters[1].RaiseConnected();
+        createdAdapters[1].RaiseDisconnected();
+        await reconnectAfterSuccess.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, Volatile.Read(ref openCalls));
+    }
+
+    [Fact]
+    public async Task BackgroundReconnectSuppression_PersistsAcrossAdmittedMidFlightCancelGenericFailureAndPendingReconnect()
+    {
+        int speakCalls = 0;
+        int openCalls = 0;
+        var midFlightSpeakStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishMidFlightSpeak = new TaskCompletionSource<SynthesizerCallResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var createdAdapters = new List<FakeSynthesizerAdapter>();
+
+        using var engine = new AzureSpeechEngine(
+            () =>
+            {
+                FakeSynthesizerAdapter? adapter = null;
+                adapter = new FakeSynthesizerAdapter(
+                    onOpenConnection: () => Interlocked.Increment(ref openCalls),
+                    onSpeak: _ =>
+                    {
+                        int n = Interlocked.Increment(ref speakCalls);
+                        return n switch
+                        {
+                            // Call 1: initial healthy synthesis so adapter has connected once.
+                            1 => Task.FromResult(new SynthesizerCallResult(Completed: true, Canceled: false, CancellationSummary: null)),
+                            // Call 2: quota exhausted while a delayed idle reconnect was pending -> latches suppression.
+                            2 => Task.FromResult(new SynthesizerCallResult(
+                                Completed: false,
+                                Canceled: true,
+                                CancellationSummary: "Quota exceeded",
+                                CancellationReason: CancellationReason.Error,
+                                ErrorCode: CancellationErrorCode.Forbidden,
+                                ErrorDetails: "Out of call volume quota")),
+                            // Call 3: admitted manual retry canceled mid-flight (dispatches Stop + Disconnected + DrainStop).
+                            3 => StartMidFlight(adapter!, midFlightSpeakStarted, finishMidFlightSpeak),
+                            // Call 4: subsequent generic transient failure -> must keep suppression latched.
+                            _ => Task.FromResult(new SynthesizerCallResult(
+                                Completed: false,
+                                Canceled: true,
+                                CancellationSummary: "Timeout",
+                                CancellationReason: CancellationReason.Error,
+                                ErrorCode: CancellationErrorCode.ServiceTimeout,
+                                ErrorDetails: "Timeout while synthesizing.")),
+                        };
+                    },
+                    onStop: () =>
+                    {
+                        adapter!.RaiseDisconnected();
+                        finishMidFlightSpeak.TrySetResult(new SynthesizerCallResult(
+                            Completed: false,
+                            Canceled: true,
+                            CancellationSummary: "Canceled",
+                            CancellationReason: CancellationReason.CancelledByUser));
+                        return Task.CompletedTask;
+                    });
+                createdAdapters.Add(adapter);
+                return adapter;
+            },
+            NullAppLogger.Instance,
+            idleReconnectBaseDelay: TimeSpan.FromMilliseconds(80));
+
+        // 1. Healthy call followed by idle disconnect that schedules an 80ms delayed reconnect.
+        Assert.Equal(SpeechSynthesisOutcome.Completed, (await engine.SpeakSsmlAsync("<speak>1</speak>", CancellationToken.None)).Outcome);
+        createdAdapters[0].RaiseConnected();
+        createdAdapters[0].RaiseDisconnected();
+
+        // 2. Before the delayed reconnect fires, call 2 fails with Forbidden -> cancels pending reconnect and latches suppression.
+        Assert.Equal(SpeechSynthesisOutcome.QuotaExceeded, (await engine.SpeakSsmlAsync("<speak>2</speak>", CancellationToken.None)).Outcome);
+        await Task.Delay(140);
+        Assert.Equal(0, Volatile.Read(ref openCalls));
+
+        // 3. Admitted manual retry creates replacement adapter, enters synthesis, and is canceled mid-flight.
+        //    DrainStopAndCleanupAsync and OnAdapterDisconnected must NOT re-warm while suppressed.
+        using (var cts = new CancellationTokenSource())
+        {
+            Task<SpeechChunkResult> midFlightTask = engine.SpeakSsmlAsync("<speak>3</speak>", cts.Token);
+            await midFlightSpeakStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            cts.Cancel();
+            Assert.Equal(SpeechSynthesisOutcome.CanceledByUser, (await midFlightTask.WaitAsync(TimeSpan.FromSeconds(5))).Outcome);
+        }
+
+        await Task.Delay(120);
+        Assert.Equal(2, createdAdapters.Count);
+        Assert.Equal(0, Volatile.Read(ref openCalls));
+
+        // 4. Subsequent generic timeout failure keeps suppression intact (no background reconnect).
+        Assert.Equal(SpeechSynthesisOutcome.Failed, (await engine.SpeakSsmlAsync("<speak>4</speak>", CancellationToken.None)).Outcome);
+        engine.Preconnect();
+        await Task.Delay(120);
+        Assert.Equal(0, Volatile.Read(ref openCalls));
+
+        static Task<SynthesizerCallResult> StartMidFlight(
+            FakeSynthesizerAdapter adapter,
+            TaskCompletionSource started,
+            TaskCompletionSource<SynthesizerCallResult> finish)
+        {
+            adapter.RaiseConnected();
+            started.TrySetResult();
+            return finish.Task;
+        }
+    }
+
     [Fact]
     public async Task RealAzureSpeechEngine_PreCanceledTokenAndDispose_SucceedsWithoutNetworkCall()
     {
@@ -628,8 +834,8 @@ public sealed class AzureSpeechEngineTests
         using var cts = new CancellationTokenSource();
         cts.Cancel();
 
-        SpeechSynthesisOutcome outcome = await engine.SpeakSsmlAsync("<speak/>", cts.Token);
-        Assert.Equal(SpeechSynthesisOutcome.CanceledByUser, outcome);
+        SpeechChunkResult result = await engine.SpeakSsmlAsync("<speak/>", cts.Token);
+        Assert.Equal(SpeechSynthesisOutcome.CanceledByUser, result.Outcome);
     }
 
     private sealed class FakeSynthesizerAdapter : ISpeechSynthesizerAdapter

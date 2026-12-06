@@ -22,6 +22,48 @@
         "enabled": true
       },
       {
+        "name": "Strip Markdown blockquote markers",
+        "pattern": "(?m)^[ \\t]{0,3}(?:>+[ \\t]+)+|(?m)^[ \\t]{0,3}>+[ \\t]*$",
+        "replacement": "",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip Markdown table separator rows",
+        "pattern": "(?m)^[ \\t]*(?:\\|[ \\t]*:?-{3,}:?[ \\t]*(?:\\|[ \\t]*:?-{3,}:?[ \\t]*)*\\|?|:?-{3,}:?[ \\t]*(?:\\|[ \\t]*:?-{3,}:?[ \\t]*)+)[ \\t]*$",
+        "replacement": "",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip Markdown table border pipes",
+        "pattern": "(?m)^[ \\t]*\\|(?>[ \\t]+)([^\\n]*\\S)(?>[ \\t]+)\\|[ \\t]*$",
+        "replacement": "$1",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip Markdown horizontal rules",
+        "pattern": "(?m)^[ \\t]*([-*_])(?:[ \\t]*\\1){2,}[ \\t]*$",
+        "replacement": "",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip Markdown task list markers",
+        "pattern": "(?m)^[ \\t]*[-*+][ \\t]+\\[[ xX]\\][ \\t]+",
+        "replacement": "",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip Markdown unordered list markers",
+        "pattern": "(?m)^[ \\t]*[-*+][ \\t]+",
+        "replacement": "",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
         "name": "Markdown images to alt text",
         "pattern": "(?<!\\\\)!\\[([^\\]]*)\\]\\((?:[^()\\s]|\\([^()\\s]*\\))*\\)",
         "replacement": "$1",

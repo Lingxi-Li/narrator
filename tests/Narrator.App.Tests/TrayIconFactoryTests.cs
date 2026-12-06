@@ -36,4 +36,28 @@ public sealed class TrayIconFactoryTests
         Assert.True(defaultPixel.B > defaultPixel.G, $"Expected blue default background pixel, got {defaultPixel}.");
         Assert.True(speakingPixel.G > speakingPixel.B && speakingPixel.G > speakingPixel.R, $"Expected green speaking background pixel, got {speakingPixel}.");
     }
+
+    [Fact]
+    public void CreateErrorIcon_ReturnsValid32x32RedIconDistinctFromDefaultAndSpeaking()
+    {
+        using Icon defaultIcon = TrayIconFactory.CreateDefaultIcon();
+        using Icon speakingIcon = TrayIconFactory.CreateSpeakingIcon();
+        using Icon errorIcon = TrayIconFactory.CreateErrorIcon();
+
+        Assert.Equal(32, errorIcon.Width);
+        Assert.Equal(32, errorIcon.Height);
+        Assert.NotEqual(IntPtr.Zero, errorIcon.Handle);
+
+        using Bitmap defaultBitmap = defaultIcon.ToBitmap();
+        using Bitmap speakingBitmap = speakingIcon.ToBitmap();
+        using Bitmap errorBitmap = errorIcon.ToBitmap();
+
+        Color defaultPixel = defaultBitmap.GetPixel(16, 4);
+        Color speakingPixel = speakingBitmap.GetPixel(16, 4);
+        Color errorPixel = errorBitmap.GetPixel(16, 4);
+
+        Assert.True(errorPixel.R > errorPixel.G && errorPixel.R > errorPixel.B, $"Expected red error background pixel, got {errorPixel}.");
+        Assert.NotEqual(defaultPixel, errorPixel);
+        Assert.NotEqual(speakingPixel, errorPixel);
+    }
 }

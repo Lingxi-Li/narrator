@@ -66,6 +66,49 @@ public static class UnicodeSanitizer
         return sb.ToString();
     }
 
+    public static string StripInvisibleFormatCharacters(string input)
+    {
+        if (string.IsNullOrEmpty(input))
+        {
+            return string.Empty;
+        }
+
+        bool hasInvisible = false;
+        for (int i = 0; i < input.Length; i++)
+        {
+            if (IsInvisibleFormatChar(input[i]))
+            {
+                hasInvisible = true;
+                break;
+            }
+        }
+
+        if (!hasInvisible)
+        {
+            return input;
+        }
+
+        var sb = new StringBuilder(input.Length);
+        for (int i = 0; i < input.Length; i++)
+        {
+            char c = input[i];
+            if (!IsInvisibleFormatChar(c))
+            {
+                sb.Append(c);
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static bool IsInvisibleFormatChar(char c)
+    {
+        return c == '\u00AD' // Soft hyphen
+            || c == '\u200B' // Zero-width space
+            || c == '\u2060' // Word joiner
+            || c == '\uFEFF'; // Zero-width no-break space / BOM
+    }
+
     private static bool IsValidXml10BmpChar(char c)
     {
         return c == '\t'

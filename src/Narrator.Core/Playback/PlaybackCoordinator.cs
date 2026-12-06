@@ -6,31 +6,49 @@ namespace Narrator.Core.Playback;
 
 public sealed class PlaybackCoordinator
 {
+    public const long DefaultMaxCachedUtteranceBytes = 32L * 1024 * 1024;
+
     private readonly IClipboardReader _clipboardReader;
     private readonly IAppLogger _logger;
+    private readonly IAudioPlayer? _audioPlayer;
     private readonly Action? _beforePrepareHook;
+    private readonly long _maxCachedUtteranceBytes;
     private readonly object _gate = new();
 
     private AppConfig? _config;
     private ISpeechEngine? _engine;
     private PlaybackState _state = PlaybackState.Idle;
+    private SpeechAlertKind _activeAlert = SpeechAlertKind.None;
+    private CachedUtterance? _lastCachedUtterance;
     private bool _admissionPaused;
+    private long _configGeneration;
     private long _generation;
     private CancellationTokenSource? _activeCts;
     private ISpeechEngine? _activeEngine;
+    private bool _activeSessionUsesEngine;
     private Task? _activeSessionTask;
     private Task? _stopTask;
 
-    public PlaybackCoordinator(IClipboardReader clipboardReader, IAppLogger? logger = null)
-        : this(clipboardReader, logger, beforePrepareHook: null)
+    public PlaybackCoordinator(
+        IClipboardReader clipboardReader,
+        IAppLogger? logger = null,
+        IAudioPlayer? audioPlayer = null)
+        : this(clipboardReader, logger, audioPlayer, beforePrepareHook: null, DefaultMaxCachedUtteranceBytes)
     {
     }
 
-    internal PlaybackCoordinator(IClipboardReader clipboardReader, IAppLogger? logger, Action? beforePrepareHook)
+    internal PlaybackCoordinator(
+        IClipboardReader clipboardReader,
+        IAppLogger? logger,
+        IAudioPlayer? audioPlayer,
+        Action? beforePrepareHook,
+        long maxCachedUtteranceBytes = DefaultMaxCachedUtteranceBytes)
     {
         _clipboardReader = clipboardReader ?? throw new ArgumentNullException(nameof(clipboardReader));
         _logger = logger ?? NullAppLogger.Instance;
+        _audioPlayer = audioPlayer;
         _beforePrepareHook = beforePrepareHook;
+        _maxCachedUtteranceBytes = maxCachedUtteranceBytes;
     }
 
     public event Action<PlaybackState>? StateChanged;
@@ -46,12 +64,26 @@ public sealed class PlaybackCoordinator
         }
     }
 
+    public SpeechAlertKind ActiveAlert
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _activeAlert;
+            }
+        }
+    }
+
     public void Configure(AppConfig? config, ISpeechEngine? engine)
     {
         lock (_gate)
         {
             _config = config;
             _engine = engine;
+            _configGeneration++;
+            _activeAlert = SpeechAlertKind.None;
+            _lastCachedUtterance = null;
         }
     }
 
@@ -116,6 +148,7 @@ public sealed class PlaybackCoordinator
         ISpeechEngine? engineSnapshot;
         CancellationTokenSource cts;
         long sessionGeneration;
+        long sessionConfigGeneration;
         var preparingPublished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         lock (_gate)
@@ -129,13 +162,16 @@ public sealed class PlaybackCoordinator
             engineSnapshot = _engine;
             cts = new CancellationTokenSource();
             sessionGeneration = ++_generation;
+            sessionConfigGeneration = _configGeneration;
 
             _state = PlaybackState.Preparing;
             _activeCts = cts;
             _activeEngine = engineSnapshot;
+            _activeSessionUsesEngine = false;
             _stopTask = null;
             _activeSessionTask = Task.Run(() => RunSessionAsync(
                 sessionGeneration,
+                sessionConfigGeneration,
                 rawText,
                 configSnapshot,
                 engineSnapshot,
@@ -198,10 +234,10 @@ public sealed class PlaybackCoordinator
     {
         _state = PlaybackState.Stopping;
 
-        if (_stopTask is null && (_activeCts is not null || _activeEngine is not null))
+        if (_stopTask is null && (_activeCts is not null || (_activeSessionUsesEngine && _activeEngine is not null)))
         {
             CancellationTokenSource? ctsToCancel = _activeCts;
-            ISpeechEngine? engineToStop = _activeEngine;
+            ISpeechEngine? engineToStop = _activeSessionUsesEngine ? _activeEngine : null;
 
             // Cancel CTS and invoke engine StopAsync on a background thread so synchronous
             // cancellation callbacks never block the UI thread or overrun StopAndWaitAsync deadlines.
@@ -241,6 +277,7 @@ public sealed class PlaybackCoordinator
 
     private async Task RunSessionAsync(
         long sessionGeneration,
+        long sessionConfigGeneration,
         string rawText,
         AppConfig config,
         ISpeechEngine engine,
@@ -266,6 +303,7 @@ public sealed class PlaybackCoordinator
                 return;
             }
 
+            CachedUtterance? cachedHit = null;
             bool enteredSpeaking = false;
             lock (_gate)
             {
@@ -273,7 +311,16 @@ public sealed class PlaybackCoordinator
                     && _state == PlaybackState.Preparing
                     && !ct.IsCancellationRequested)
                 {
+                    if (_audioPlayer is not null
+                        && _configGeneration == sessionConfigGeneration
+                        && _lastCachedUtterance is not null
+                        && _lastCachedUtterance.Matches(chunks))
+                    {
+                        cachedHit = _lastCachedUtterance;
+                    }
+
                     _state = PlaybackState.Speaking;
+                    _activeSessionUsesEngine = cachedHit is null;
                     enteredSpeaking = true;
                 }
             }
@@ -285,24 +332,113 @@ public sealed class PlaybackCoordinator
 
             RaiseStateChanged(PlaybackState.Speaking);
 
+            bool shouldSynthesizeLive = true;
+            if (cachedHit is not null && _audioPlayer is not null)
+            {
+                shouldSynthesizeLive = false;
+                for (int i = 0; i < cachedHit.ChunkAudio.Count; i++)
+                {
+                    if (ct.IsCancellationRequested || IsStoppingLocked(sessionGeneration))
+                    {
+                        break;
+                    }
+
+                    try
+                    {
+                        bool played = await _audioPlayer.PlayWavAsync(cachedHit.ChunkAudio[i], ct).ConfigureAwait(false);
+                        if (!played)
+                        {
+                            break;
+                        }
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.Warn($"Cached audio playback failed on chunk {i + 1} of {cachedHit.ChunkAudio.Count}: {ex.Message}");
+                        InvalidateCachedUtteranceIfSame(cachedHit);
+
+                        if (i == 0 && TryEnableLiveEngineForSession(sessionGeneration, ct))
+                        {
+                            shouldSynthesizeLive = true;
+                        }
+
+                        break;
+                    }
+                }
+            }
+
+            if (!shouldSynthesizeLive)
+            {
+                return;
+            }
+
+            bool completedAllChunks = true;
+            bool canCache = _audioPlayer is not null;
+            long totalCachedBytes = 0;
+            List<byte[]>? capturedAudio = canCache ? new List<byte[]>(chunks.Count) : null;
+
             for (int i = 0; i < chunks.Count; i++)
             {
                 if (ct.IsCancellationRequested || IsStoppingLocked(sessionGeneration))
                 {
+                    completedAllChunks = false;
                     break;
                 }
 
-                SpeechSynthesisOutcome outcome = await engine.SpeakSsmlAsync(chunks[i].Ssml, ct).ConfigureAwait(false);
+                SpeechChunkResult chunkResult = await engine.SpeakSsmlAsync(chunks[i].Ssml, ct).ConfigureAwait(false);
+                SpeechSynthesisOutcome outcome = chunkResult.Outcome;
+                if (outcome == SpeechSynthesisOutcome.Completed)
+                {
+                    UpdateAlertIfCurrentConfig(sessionConfigGeneration, SpeechAlertKind.None);
+
+                    if (canCache)
+                    {
+                        byte[]? audio = chunkResult.AudioData;
+                        if (audio is { Length: > 0 }
+                            && totalCachedBytes + audio.Length <= _maxCachedUtteranceBytes
+                            && _audioPlayer!.CanPlayWav(audio))
+                        {
+                            capturedAudio!.Add(audio);
+                            totalCachedBytes += audio.Length;
+                        }
+                        else
+                        {
+                            canCache = false;
+                            capturedAudio = null;
+                        }
+                    }
+
+                    continue;
+                }
+
+                completedAllChunks = false;
+
                 if (outcome == SpeechSynthesisOutcome.CanceledByUser)
                 {
                     break;
                 }
 
-                if (outcome == SpeechSynthesisOutcome.Failed)
+                SpeechAlertKind alert = MapAlertKind(outcome);
+                if (alert != SpeechAlertKind.None)
                 {
-                    _logger.Warn($"Speech synthesis failed on chunk {i + 1} of {chunks.Count}; aborting remaining chunks.");
+                    UpdateAlertIfCurrentConfig(sessionConfigGeneration, alert);
+                    _logger.Warn($"Speech synthesis stopped on chunk {i + 1} of {chunks.Count} ({outcome}); aborting remaining chunks.");
                     break;
                 }
+
+                _logger.Warn($"Speech synthesis failed on chunk {i + 1} of {chunks.Count}; aborting remaining chunks.");
+                break;
+            }
+
+            if (completedAllChunks && _audioPlayer is not null && !ct.IsCancellationRequested)
+            {
+                CachedUtterance? nextCache = canCache && capturedAudio is not null && capturedAudio.Count == chunks.Count
+                    ? new CachedUtterance(chunks.Select(static c => c.Ssml).ToArray(), capturedAudio)
+                    : null;
+                UpdateCachedUtteranceIfStillActive(sessionGeneration, sessionConfigGeneration, ct, nextCache);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -318,6 +454,72 @@ public sealed class PlaybackCoordinator
             await preparingPublishedTask.ConfigureAwait(false);
             await FinishSessionAsync(sessionGeneration, cts).ConfigureAwait(false);
         }
+    }
+
+    private bool TryEnableLiveEngineForSession(long sessionGeneration, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            if (_generation != sessionGeneration || _state != PlaybackState.Speaking || ct.IsCancellationRequested)
+            {
+                return false;
+            }
+
+            _activeSessionUsesEngine = true;
+            return true;
+        }
+    }
+
+    private void InvalidateCachedUtteranceIfSame(CachedUtterance expected)
+    {
+        lock (_gate)
+        {
+            if (ReferenceEquals(_lastCachedUtterance, expected))
+            {
+                _lastCachedUtterance = null;
+            }
+        }
+    }
+
+    private void UpdateCachedUtteranceIfStillActive(
+        long sessionGeneration,
+        long sessionConfigGeneration,
+        CancellationToken ct,
+        CachedUtterance? utterance)
+    {
+        lock (_gate)
+        {
+            if (_generation == sessionGeneration
+                && _state == PlaybackState.Speaking
+                && !ct.IsCancellationRequested
+                && _configGeneration == sessionConfigGeneration)
+            {
+                _lastCachedUtterance = utterance;
+            }
+        }
+    }
+
+    private void UpdateAlertIfCurrentConfig(long sessionConfigGeneration, SpeechAlertKind alert)
+    {
+        lock (_gate)
+        {
+            if (_configGeneration == sessionConfigGeneration)
+            {
+                _activeAlert = alert;
+            }
+        }
+    }
+
+    private static SpeechAlertKind MapAlertKind(SpeechSynthesisOutcome outcome)
+    {
+        return outcome switch
+        {
+            SpeechSynthesisOutcome.QuotaExceeded => SpeechAlertKind.QuotaExceeded,
+            SpeechSynthesisOutcome.QuotaOrAccessDenied => SpeechAlertKind.QuotaOrAccessDenied,
+            SpeechSynthesisOutcome.AuthenticationError => SpeechAlertKind.AuthenticationError,
+            SpeechSynthesisOutcome.RateOrQuotaLimited => SpeechAlertKind.RateOrQuotaLimited,
+            _ => SpeechAlertKind.None,
+        };
     }
 
     private bool IsStoppingLocked(long sessionGeneration)
@@ -351,6 +553,7 @@ public sealed class PlaybackCoordinator
                 {
                     _activeCts = null;
                     _activeEngine = null;
+                    _activeSessionUsesEngine = false;
                     _stopTask = null;
                     _activeSessionTask = null;
                     _state = PlaybackState.Idle;
@@ -389,6 +592,30 @@ public sealed class PlaybackCoordinator
         catch (Exception ex)
         {
             _logger.Error("Playback StateChanged subscriber threw an exception.", ex);
+        }
+    }
+
+    private sealed class CachedUtterance(IReadOnlyList<string> chunkSsmls, IReadOnlyList<byte[]> chunkAudio)
+    {
+        public IReadOnlyList<string> ChunkSsmls { get; } = chunkSsmls;
+        public IReadOnlyList<byte[]> ChunkAudio { get; } = chunkAudio;
+
+        public bool Matches(IReadOnlyList<SsmlChunk> chunks)
+        {
+            if (ChunkSsmls.Count != chunks.Count)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < chunks.Count; i++)
+            {
+                if (!string.Equals(ChunkSsmls[i], chunks[i].Ssml, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
     }
 }

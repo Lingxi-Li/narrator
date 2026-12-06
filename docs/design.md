@@ -51,6 +51,7 @@ narrator/
 │   │   │   ├── HotkeyModifiers.cs
 │   │   │   └── HotkeyParser.cs
 │   │   ├── Playback/
+│   │   │   ├── IAudioPlayer.cs
 │   │   │   ├── IClipboardReader.cs
 │   │   │   ├── ISpeechEngine.cs
 │   │   │   ├── SpeechSynthesisOutcome.cs
@@ -66,6 +67,9 @@ narrator/
 │       ├── config.example.json
 │       ├── Program.cs
 │       ├── NarratorApplicationContext.cs
+│       ├── Audio/
+│       │   ├── WavPcmParser.cs
+│       │   └── WinMmAudioPlayer.cs
 │       ├── Clipboard/
 │       │   └── WinFormsClipboardReader.cs
 │       ├── Diagnostics/
@@ -93,7 +97,8 @@ narrator/
         ├── GlobalHotkeyWindowTests.cs
         ├── TrayIconFactoryTests.cs
         ├── AzureSpeechEngineTests.cs
-        └── NarratorApplicationContextTests.cs
+        ├── NarratorApplicationContextTests.cs
+        └── WinMmAudioPlayerTests.cs
 ```
 
 Separating platform-independent logic into `Narrator.Core` allows unit testing of configuration loading, hotkey parsing, text processing, SSML generation, chunking, and playback concurrency without WinForms handles or live Azure credentials.
@@ -141,12 +146,13 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
 
 - `NarratorApplicationContext` inherits from `System.Windows.Forms.ApplicationContext` and never creates a visible `Form`.
 - It creates a `NotifyIcon` with programmatically generated 32x32 icons (`TrayIconFactory`, converted via `GetHicon` with `DestroyIcon` cleanup of the temporary native handle after cloning) and a `ContextMenuStrip` containing two items: **Reload configuration** and **Exit**.
-- Both idle (blue) and active-speaking (green) `Icon` instances are pre-created once on startup and swapped on the UI thread via the captured `SynchronizationContext`: the tray icon switches to green when `PlaybackState` is `Preparing` or `Speaking` (giving immediate visual feedback on hotkey trigger) and returns to blue when `Stopping` or `Idle`.
-- Tray tooltip text is capped to WinForms' 63-character limit and updated exclusively on the UI thread via the captured `SynchronizationContext`:
-  - `Narrator` when idle with valid config and active hotkey.
-  - `Narrator - Speaking` when preparing or speaking.
-  - `Narrator - Config error` when no valid configuration is loaded.
-  - `Narrator - Hotkey error` when configuration is valid but hotkey registration failed.
+- Idle (blue), active-speaking (green), and non-transient error/alert (red) `Icon` instances are pre-created once on startup and swapped on the UI thread via the captured `SynchronizationContext`.
+- Tray icon and tooltip text (capped to WinForms' 63-character limit) are updated exclusively on the UI thread by reading live coordinator state and alert status in priority order:
+  1. Red + `Narrator - Config error` when no valid configuration is loaded (hides without clearing any underlying playback alert).
+  2. Red + `Narrator - Hotkey error` when configuration is valid but hotkey registration failed (hides without clearing any underlying playback alert).
+  3. Green + `Narrator - Speaking` when `PlaybackState` is `Preparing` or `Speaking` (immediate visual feedback on hotkey trigger).
+  4. Red + `Narrator - Quota exceeded`, `Narrator - Quota or access error`, `Narrator - Auth error`, or `Narrator - Rate or quota limit` when `PlaybackState` is `Idle` or `Stopping` with a latched non-transient `SpeechAlertKind`.
+  5. Blue + `Narrator` when `PlaybackState` is `Idle` or `Stopping` with valid config, registered hotkey, and no active alert (including after transient network or server timeouts).
 - All UI callbacks check a `_disposed` flag on the UI thread before touching `NotifyIcon` or menu items so late background notifications never access disposed WinForms controls.
 - All `async void` WinForms event handlers (hotkey press, **Reload configuration**, and **Exit**) wrap their entire body in `try/catch` to log unexpected exceptions and keep the message pump alive.
 - **Lifecycle gate and shutdown cancellation**:
@@ -226,12 +232,25 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
   5. If the sanitized text is empty/whitespace-only, exit cleanly without touching `ISpeechEngine`.
   6. Transition `Preparing -> Speaking` under `_gate` only if the session is still active and not cancelled; if already cancelled, skip synthesis completely.
   7. For each SSML chunk, call `await engine.SpeakSsmlAsync(chunkSsml, ct)`:
-     - On `SpeechSynthesisOutcome.Completed`: proceed to the next chunk.
-     - On `SpeechSynthesisOutcome.CanceledByUser`: break immediately.
-     - On `SpeechSynthesisOutcome.Failed`: log and break immediately so remaining chunks do not make redundant failing requests to Azure.
+     - On `SpeechSynthesisOutcome.Completed`: clear any latched `ActiveAlert` (guarded by `_configGeneration`) and proceed to the next chunk.
+     - On `SpeechSynthesisOutcome.CanceledByUser`: break immediately without altering `ActiveAlert`.
+     - On a non-transient alert outcome (`QuotaExceeded`, `QuotaOrAccessDenied`, `AuthenticationError`, `RateOrQuotaLimited`): latch `ActiveAlert` (guarded by `_configGeneration`), log, and break immediately so remaining chunks are aborted.
+     - On generic `SpeechSynthesisOutcome.Failed`: log and break immediately without clearing a previously latched `ActiveAlert`.
   8. Wrap the entire background session body (preprocessing, chunking, SSML building, and synthesis loop) in `try/catch`: treat `OperationCanceledException` when `ct.IsCancellationRequested` as normal cancellation, and log any unexpected exception while aborting remaining chunks cleanly so no background task exception goes unobserved.
+- **In-memory last-utterance audio cache (`PlaybackCoordinator` + `WinMmAudioPlayer`)**:
+  - To avoid consuming Azure Speech character quota on accidental double-triggers or immediate replays of the same clipboard text, `PlaybackCoordinator` keeps at most one completed utterance in memory (keyed by the exact ordered list of chunk SSML strings, capped at `32 MB` total PCM WAV bytes, zero disk persistence, zero extra configuration).
+  - On live synthesis completion (`ResultReason.SynthesizingAudioCompleted`), `AzureSpeechSynthesizerAdapter` returns the synthesized RIFF WAV `AudioData` alongside `SpeechSynthesisOutcome.Completed`.
+  - Only when all chunks of an utterance complete while the session is still active (`Speaking` and not canceled) does `PlaybackCoordinator` update the cache: if every chunk passed `IAudioPlayer.CanPlayWav` and total audio stays within `32 MB`, the new entry replaces the cache; if the completed utterance is uncacheable (for example exceeding `32 MB`), the previous cache entry is evicted rather than keeping a stale older message.
+  - Failed or interrupted utterances (including a stop racing the final chunk's completion) leave any previous valid cache entry intact, and committed configuration reloads (`Configure`) clear the cache.
+  - On a cache hit, `PlaybackCoordinator` transitions `Idle -> Preparing -> Speaking -> Idle` as usual and plays each cached WAV locally via `WinMmAudioPlayer` (`winmm.dll` `waveOut*` with `CALLBACK_EVENT` and instant `waveOutReset` interruption via token cancellation without invoking `ISpeechEngine.StopAsync()`) with zero Azure requests and without clearing any latched `ActiveAlert`.
+  - If local cached playback fails unexpectedly on chunk 0, `PlaybackCoordinator` invalidates the cache entry and falls back to live Azure synthesis; if a failure occurs on a later chunk (after earlier audio has already played), it invalidates the cache entry and aborts the session cleanly without restarting from live synthesis.
+- **Alert ownership and recovery (`ActiveAlert`)**:
+  - `PlaybackCoordinator` is the single authoritative owner of `ActiveAlert` (`SpeechAlertKind`), guarded by `_gate` and versioned by `_configGeneration` (incremented on every `Configure` call).
+  - `ActiveAlert` is always updated before `FinishSessionAsync` transitions `_state` to `Idle` and raises `StateChanged(PlaybackState.Idle)`, so UI callbacks reading live state never observe stale or out-of-order alerts.
+  - Empty or preprocessed-to-empty clipboards perform zero synthesis calls and leave `ActiveAlert` unchanged.
+  - Committed configuration reloads reset `ActiveAlert` to `None` via `Configure`; invalid, failed, or aborted reloads preserve the existing latch.
 - **Hotkey pressed while `Preparing` or `Speaking`**:
-  1. Under `_gate`, transition state to `Stopping`, detach/cancel the session's `CancellationTokenSource`, and start (or coalesce with) an in-flight `_stopTask` that invokes `engine.StopAsync()`.
+  1. Under `_gate`, transition state to `Stopping`, detach/cancel the session's `CancellationTokenSource`, and—only when the active session is using the live `ISpeechEngine` (rather than `Preparing` or cached local playback)—start or coalesce an in-flight `_stopTask` invoking `engine.StopAsync()`.
   2. Do not start a new utterance on this keypress.
 - **Hotkey pressed while `Stopping`**:
   - Ignore the keypress until the session finishes transitioning back to `Idle`.
@@ -263,10 +282,15 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
     5. Awaits `speakTask` with `using var result = await speakTask.ConfigureAwait(false)` so every `SpeechSynthesisResult` is deterministically disposed, and `using` on `CancellationTokenRegistration` unregisters the callback before returning.
     6. Before returning from `SpeakSsmlAsync`, awaits any `_inFlightStopTask` created for that generation (observing and logging any stop exception) and resets `_speakStarted = false`.
   - **Result and exception handling**:
-    - `ResultReason.SynthesizingAudioCompleted` -> returns `SpeechSynthesisOutcome.Completed`.
+    - `ResultReason.SynthesizingAudioCompleted` -> clears engine-level background reconnect suppression and returns `SpeechSynthesisOutcome.Completed`.
     - `ResultReason.Canceled`:
       - If `ct.IsCancellationRequested` or `_stopRequested` -> returns `SpeechSynthesisOutcome.CanceledByUser`.
-      - Otherwise reads `SpeechSynthesisCancellationDetails.FromResult(result)`, logs `Reason`, `ErrorCode`, and `ErrorDetails`, marks `_synthesizerNeedsReset = true`, and returns `SpeechSynthesisOutcome.Failed`.
+      - Otherwise passes structured `CancellationReason`, `CancellationErrorCode`, and `ErrorDetails` across `ISpeechSynthesizerAdapter`, logs the summary, marks `_synthesizerNeedsReset = true`, and classifies `CancellationReason.Error` deterministically:
+        1. `CancellationErrorCode.Forbidden` or explicit non-concurrency quota phrases (`"out of call volume quota"`, `"ran out of quota"`, `"quota exceeded"` excluding `"concurrent"`) -> `SpeechSynthesisOutcome.QuotaExceeded`.
+        2. `CancellationErrorCode.AuthenticationFailure` with `"(403)"` -> `SpeechSynthesisOutcome.QuotaOrAccessDenied`; otherwise -> `SpeechSynthesisOutcome.AuthenticationError`.
+        3. `CancellationErrorCode.TooManyRequests` -> `SpeechSynthesisOutcome.RateOrQuotaLimited`.
+        4. All other cancellation errors (such as `ServiceTimeout`, `ServiceUnavailable`, `ServiceError`, or `BadRequest`/`ConnectionFailure` without explicit quota phrases) -> `SpeechSynthesisOutcome.Failed`.
+      - On any non-transient alert outcome (`QuotaExceeded`, `QuotaOrAccessDenied`, `AuthenticationError`, `RateOrQuotaLimited`), sets an engine-scoped `_backgroundReconnectSuppressed` flag (independent of adapter lifetime), cancels pending delayed reconnects, and suppresses all background `Preconnect` / auto-reconnect entry points until a subsequent manual synthesis completes or the engine is replaced on reload.
     - Unexpected exceptions thrown by SDK creation or `SpeakSsmlAsync` are caught, logged, mark `_synthesizerNeedsReset = true`, and return `SpeechSynthesisOutcome.Failed` (unless `ct.IsCancellationRequested`, in which case `CanceledByUser` is returned).
   - **Faulted synthesizer cleanup**:
     - Once `SpeakSsmlAsync` finishes draining any `_inFlightStopTask`, if `_synthesizerNeedsReset` is `true`, it disposes the faulted `_synthesizer` and `_audioConfig` immediately under `_sync` rather than leaking them until the next utterance.
@@ -306,6 +330,48 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
         "name": "Strip fenced code blocks",
         "pattern": "(?m)^```[^\\n]*\\n[\\s\\S]*?^```[ \\t]*$",
         "replacement": " ",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip Markdown blockquote markers",
+        "pattern": "(?m)^[ \\t]{0,3}(?:>+[ \\t]+)+|(?m)^[ \\t]{0,3}>+[ \\t]*$",
+        "replacement": "",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip Markdown table separator rows",
+        "pattern": "(?m)^[ \\t]*(?:\\|[ \\t]*:?-{3,}:?[ \\t]*(?:\\|[ \\t]*:?-{3,}:?[ \\t]*)*\\|?|:?-{3,}:?[ \\t]*(?:\\|[ \\t]*:?-{3,}:?[ \\t]*)+)[ \\t]*$",
+        "replacement": "",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip Markdown table border pipes",
+        "pattern": "(?m)^[ \\t]*\\|(?>[ \\t]+)([^\\n]*\\S)(?>[ \\t]+)\\|[ \\t]*$",
+        "replacement": "$1",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip Markdown horizontal rules",
+        "pattern": "(?m)^[ \\t]*([-*_])(?:[ \\t]*\\1){2,}[ \\t]*$",
+        "replacement": "",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip Markdown task list markers",
+        "pattern": "(?m)^[ \\t]*[-*+][ \\t]+\\[[ xX]\\][ \\t]+",
+        "replacement": "",
+        "isRegex": true,
+        "enabled": true
+      },
+      {
+        "name": "Strip Markdown unordered list markers",
+        "pattern": "(?m)^[ \\t]*[-*+][ \\t]+",
+        "replacement": "",
         "isRegex": true,
         "enabled": true
       },
@@ -381,6 +447,7 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
 #### Supported Default Markdown Subset
 
 - Fenced code blocks delimited by triple backticks at line start are replaced with whitespace so long code listings are skipped.
+- Structural markers with no spoken value—blockquote prefixes (`> `), table separator rows (`|---|---|`), outer table border pipes on space-padded GFM rows (`| ... |`), horizontal rules (`---`, `***`, `___`), task list checkboxes (`- [x] `), unordered list bullets (`- `, `* `, `+ `), and heading markers (`## `)—are stripped while preserving escaped pipes (`\| literal \|`), inline operators such as `a > b`, `>50%`, `|x| > |y|`, and CLI flags like `-v`.
 - Inline links `[text](url)` and images `![alt](url)` support empty targets (`[text]()`) and one level of balanced parentheses in URLs (`[text](https://example.com/a_(b))`).
 - Nested multi-level parentheses, reference-style links, and double-backslash edge cases are outside the default regex subset and are preserved rather than corrupted.
 - Emphasis rules strip `***bold italic***`, `**bold**`, `__bold__`, `~~strikethrough~~`, `*italic*`, and `_italic_` while preserving word-internal underscores (such as `snake_case_name`) and single-backslash-escaped delimiters (such as `\*literal\*`).
@@ -410,7 +477,7 @@ The pipeline strictly separates plain-text rules, Unicode/XML sanitization, SSML
 
 ### Stage 1: Ordered Plain-Text Rules (`TextProcessingPipeline`)
 
-1. Normalize line endings (`\r\n` and `\r` -> `\n`).
+1. Normalize line endings (`\r\n` and `\r` -> `\n`) and strip non-semantic invisible format characters (`U+00AD` soft hyphen, `U+200B` zero-width space, `U+2060` word joiner, and `U+FEFF` BOM) so they never incur Azure billing or break line-start rules.
 2. Apply enabled `textProcessing.rules` in declared order:
    - `isRegex == true`: run the precompiled `Regex` (`RegexOptions.CultureInvariant`, optional `RegexOptions.IgnoreCase`, 200 ms match timeout); if `RegexMatchTimeoutException` occurs, log the rule name/index and skip that rule.
    - `isRegex == false`: run `string.Replace` with `Ordinal` or `OrdinalIgnoreCase`.

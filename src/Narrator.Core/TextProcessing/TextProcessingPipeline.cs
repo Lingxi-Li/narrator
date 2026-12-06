@@ -25,6 +25,10 @@ public static class TextProcessingPipeline
         string text = rawText.Replace("\r\n", "\n", StringComparison.Ordinal)
                              .Replace("\r", "\n", StringComparison.Ordinal);
 
+        // Strip non-semantic invisible format characters (BOM, ZWSP, soft hyphen, word joiner)
+        // before applying rules so line-start Markdown rules match cleanly and Azure is not billed for them.
+        text = UnicodeSanitizer.StripInvisibleFormatCharacters(text);
+
         for (int i = 0; i < rules.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
