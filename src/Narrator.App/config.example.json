@@ -1,8 +1,18 @@
 {
   "azureSpeech": {
-    "key": "YOUR_AZURE_SPEECH_KEY",
     "region": "southeastasia",
-    "voiceName": "zh-CN-Xiaoxiao2:DragonHDFlashLatestNeural"
+    "voiceName": "zh-CN-Xiaoxiao2:DragonHDFlashLatestNeural",
+    "resources": [
+      {
+        "name": "Primary",
+        "key": "YOUR_AZURE_SPEECH_KEY"
+      },
+      {
+        "name": "Backup",
+        "key": "YOUR_AZURE_SPEECH_KEY",
+        "region": "eastasia"
+      }
+    ]
   },
   "hotkey": "Ctrl+Shift+;",
   "ssml": {

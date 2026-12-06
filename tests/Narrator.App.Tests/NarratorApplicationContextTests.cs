@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Narrator.App.Hotkey;
+using Narrator.App.Speech;
 using Narrator.Core.Config;
 using Narrator.Core.Diagnostics;
 using Narrator.Core.Hotkey;
@@ -18,8 +19,10 @@ public sealed class NarratorApplicationContextTests
             $$"""
               {
                 "azureSpeech": {
-                  "key": "{{key}}",
-                  "region": "{{region}}"
+                  "region": "{{region}}",
+                  "resources": [
+                    { "name": "Primary", "key": "{{key}}" }
+                  ]
                 },
                 "hotkey": "{{hotkey}}"
               }
@@ -95,16 +98,16 @@ public sealed class NarratorApplicationContextTests
 
                 Assert.Single(createdEngines);
                 Assert.Equal(1, createdEngines[0].PreconnectCalls);
-                Assert.Equal("key-v1", context.ActiveConfig!.AzureSpeech.Key);
+                Assert.Equal("key-v1", context.ActiveConfig!.AzureSpeech.Resources[0].Key);
                 Assert.Equal("Ctrl+Shift+;", hotkey.CurrentChord!.Value.DisplayText);
 
                 File.WriteAllText(
                     configPath,
-                    """{ "azureSpeech": { "key": "key-v2", "region": "eastus" }, "hotkey": "Alt+F9" }""");
+                    """{ "azureSpeech": { "region": "eastus", "resources": [{ "name": "Primary", "key": "key-v2" }] }, "hotkey": "Alt+F9" }""");
 
                 await context.ReloadConfigurationAsync();
 
-                Assert.Equal("key-v1", context.ActiveConfig!.AzureSpeech.Key);
+                Assert.Equal("key-v1", context.ActiveConfig!.AzureSpeech.Resources[0].Key);
                 Assert.Same(createdEngines[0], context.ActiveEngine);
                 Assert.False(createdEngines[0].Disposed);
                 Assert.Equal(1, createdEngines[0].PreconnectCalls);
@@ -150,13 +153,13 @@ public sealed class NarratorApplicationContextTests
 
                 File.WriteAllText(
                     configPath,
-                    """{ "azureSpeech": { "key": "key-v2", "region": "eastus" }, "hotkey": "Alt+F9" }""");
+                    """{ "azureSpeech": { "region": "eastus", "resources": [{ "name": "Primary", "key": "key-v2" }] }, "hotkey": "Alt+F9" }""");
 
                 await context.ReloadConfigurationAsync();
 
                 Assert.True(hotkey.IsRegistered);
                 Assert.Equal("Ctrl+Shift+;", hotkey.CurrentChord!.Value.DisplayText);
-                Assert.Equal("key-v2", context.ActiveConfig!.AzureSpeech.Key);
+                Assert.Equal("key-v2", context.ActiveConfig!.AzureSpeech.Resources[0].Key);
                 Assert.Equal(2, createdEngines.Count);
                 Assert.Equal(1, createdEngines[1].PreconnectCalls);
             });
@@ -203,7 +206,7 @@ public sealed class NarratorApplicationContextTests
 
                 File.WriteAllText(
                     configPath,
-                    """{ "azureSpeech": { "key": "key-v2", "region": "eastus" } }""");
+                    """{ "azureSpeech": { "region": "eastus", "resources": [{ "name": "Primary", "key": "key-v2" }] } }""");
 
                 await context.ReloadConfigurationAsync();
 
@@ -212,7 +215,7 @@ public sealed class NarratorApplicationContextTests
                 Assert.False(createdEngines[0].Disposed, "Active engine must not be disposed when stop timed out.");
                 Assert.True(createdEngines[1].Disposed, "Unused replacement engine must be disposed when reload aborts.");
                 Assert.Equal(0, createdEngines[1].PreconnectCalls);
-                Assert.Equal("key-v1", context.ActiveConfig!.AzureSpeech.Key);
+                Assert.Equal("key-v1", context.ActiveConfig!.AzureSpeech.Resources[0].Key);
 
                 neverFinishSpeak.TrySetResult(SpeechSynthesisOutcome.CanceledByUser);
             });
@@ -259,7 +262,7 @@ public sealed class NarratorApplicationContextTests
 
                 File.WriteAllText(
                     configPath,
-                    """{ "azureSpeech": { "key": "key-v2", "region": "eastus" } }""");
+                    """{ "azureSpeech": { "region": "eastus", "resources": [{ "name": "Primary", "key": "key-v2" }] } }""");
 
                 // Start a reload with a 10s stop timeout, then immediately trigger Exit with a 150ms deadline.
                 Task reloadTask = context.ReloadConfigurationAsync();
@@ -459,7 +462,7 @@ public sealed class NarratorApplicationContextTests
                 // 2. Write valid config, reload while hotkey registration fails -> still red + Hotkey error tooltip.
                 File.WriteAllText(
                     missingConfigPath,
-                    """{ "azureSpeech": { "key": "key-v1", "region": "southeastasia" } }""");
+                    """{ "azureSpeech": { "region": "southeastasia", "resources": [{ "name": "Primary", "key": "key-v1" }] } }""");
 
                 await context.ReloadConfigurationAsync();
                 Assert.True(context.IsErrorIconActive);
@@ -692,6 +695,636 @@ public sealed class NarratorApplicationContextTests
         }
     }
 
+    [Fact]
+    public void TrayTooltip_ShowsFallbackResourceOnlyAfterFailover_AndResetsOnReload()
+    {
+        string configPath = WriteTempConfig("key-v1");
+        try
+        {
+            RunOnWinFormsStaThread(async () =>
+            {
+                var hotkey = new FakeGlobalHotkey();
+                int factoryCalls = 0;
+
+                using var context = new NarratorApplicationContext(
+                    configPath,
+                    NullAppLogger.Instance,
+                    new StubClipboardReader("Failover tooltip test"),
+                    hotkey,
+                    (_, _) =>
+                    {
+                        int n = Interlocked.Increment(ref factoryCalls);
+                        StubSpeechEngine? eng = null;
+                        eng = new StubSpeechEngine(
+                            onSpeak: (_, _) =>
+                            {
+                                if (n == 1)
+                                {
+                                    eng!.ActiveFallbackResourceName = "Backup-EastAsia";
+                                }
+
+                                return Task.FromResult(SpeechSynthesisOutcome.Completed);
+                            });
+                        return eng;
+                    },
+                    reloadStopTimeout: TimeSpan.FromSeconds(1),
+                    exitTotalTimeout: TimeSpan.FromSeconds(1));
+
+                // 1. Before any failover -> plain "Narrator" tooltip (no resource suffix).
+                Assert.Equal("Narrator", context.CurrentTooltip);
+
+                // 2. After failover -> idle tooltip displays active fallback resource name.
+                hotkey.RaisePressed();
+                await WaitUntilAsync(
+                    () => context.PlaybackState == PlaybackState.Idle
+                        && !context.IsSpeakingIconActive
+                        && context.CurrentTooltip == "Narrator (Backup-EastAsia)",
+                    TimeSpan.FromSeconds(5));
+                Assert.False(context.IsErrorIconActive);
+                Assert.Equal("Narrator (Backup-EastAsia)", context.CurrentTooltip);
+
+                // 3. Reloading configuration recreates engine starting from primary -> tooltip resets to "Narrator".
+                await context.ReloadConfigurationAsync();
+                Assert.Equal("Narrator", context.CurrentTooltip);
+            });
+        }
+        finally
+        {
+            File.Delete(configPath);
+        }
+    }
+
+    [Fact]
+    public void StartupHealthCheck_ShowsYellowIconAndBlocksHotkeyPreconnectAndReload_UntilHealthy()
+    {
+        string configPath = Path.Combine(Path.GetTempPath(), $"narrator-test-{Guid.NewGuid():N}.json");
+        File.WriteAllText(
+            configPath,
+            """
+            {
+              "azureSpeech": {
+                "region": "southeastasia",
+                "resources": [
+                  { "name": "Primary", "key": "key-1" },
+                  { "name": "Backup", "key": "key-2", "region": "eastasia" }
+                ]
+              }
+            }
+            """);
+        try
+        {
+            RunOnWinFormsStaThread(async () =>
+            {
+                var hotkey = new FakeGlobalHotkey();
+                var createdEngines = new List<StubSpeechEngine>();
+                int speakCalls = 0;
+                var releaseCheck = new TaskCompletionSource<ResourceHealthCheckResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+                Action<AzureSpeechResourceConfig>? notifyChecking = null;
+                var checker = new StubResourceHealthChecker((cfg, _, onChecking, _) =>
+                {
+                    notifyChecking = onChecking;
+                    onChecking?.Invoke(cfg.Resources[0]);
+                    return releaseCheck.Task;
+                });
+
+                using var context = new NarratorApplicationContext(
+                    configPath,
+                    NullAppLogger.Instance,
+                    new StubClipboardReader("Blocked while checking"),
+                    hotkey,
+                    (_, _) =>
+                    {
+                        var eng = new StubSpeechEngine(onSpeak: (_, _) =>
+                        {
+                            Interlocked.Increment(ref speakCalls);
+                            return Task.FromResult(SpeechSynthesisOutcome.Completed);
+                        });
+                        createdEngines.Add(eng);
+                        return eng;
+                    },
+                    reloadStopTimeout: TimeSpan.FromSeconds(1),
+                    exitTotalTimeout: TimeSpan.FromSeconds(1),
+                    resourceHealthChecker: checker);
+
+                // While health check is running -> yellow icon, checking tooltip, hotkey/reload/preconnect blocked.
+                Assert.True(context.IsCheckingIconActive);
+                Assert.Equal("Narrator - Checking (Primary)", context.CurrentTooltip);
+                Assert.False(context.IsReloadMenuEnabled);
+                Assert.False(hotkey.IsRegistered);
+                Assert.Single(createdEngines);
+                Assert.Equal(0, createdEngines[0].PreconnectCalls);
+
+                hotkey.RaisePressed();
+                await context.ReloadConfigurationAsync();
+                Assert.Equal(0, Volatile.Read(ref speakCalls));
+                Assert.Single(createdEngines);
+
+                // Progress to second resource updates tooltip while remaining yellow.
+                notifyChecking!(new AzureSpeechResourceConfig
+                {
+                    Name = "Backup",
+                    Key = "key-2",
+                    Region = "eastasia",
+                });
+                await WaitUntilAsync(
+                    () => context.CurrentTooltip == "Narrator - Checking (Backup)",
+                    TimeSpan.FromSeconds(5));
+                Assert.True(context.IsCheckingIconActive);
+
+                // Passing check commits config, registers hotkey, starts preconnect, and switches to blue.
+                releaseCheck.TrySetResult(new ResourceHealthCheckResult(IsHealthy: true));
+                await context.StartupTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.False(context.IsCheckingIconActive);
+                Assert.False(context.IsErrorIconActive);
+                Assert.Equal("Narrator", context.CurrentTooltip);
+                Assert.True(hotkey.IsRegistered);
+                Assert.True(context.IsReloadMenuEnabled);
+                Assert.Equal(1, createdEngines[0].PreconnectCalls);
+            });
+        }
+        finally
+        {
+            File.Delete(configPath);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void StartupHealthCheck_WhenResourceFails_TurnsRedShowsDialogAndExitsApplicationRun(bool failSynchronously)
+    {
+        string configPath = WriteTempConfig("bad-key", region: "southeastasia");
+        try
+        {
+            Exception? threadFailure = null;
+            string? dialogTitle = null;
+            string? dialogMessage = null;
+            bool iconWasRedWhenDialogShown = false;
+            string? tooltipWhenDialogShown = null;
+            StubSpeechEngine? engine = null;
+            var hotkey = new FakeGlobalHotkey();
+
+            var failureResult = new ResourceHealthCheckResult(
+                IsHealthy: false,
+                FailedResourceName: "Primary",
+                FailedResourceRegion: "southeastasia",
+                FailureReason: "Authentication failed (HTTP 401). Check the subscription key and region.",
+                ShortStatus: "Auth error",
+                HttpStatusCode: 401);
+
+            var checker = new StubResourceHealthChecker(async (_, _, _, _) =>
+            {
+                if (!failSynchronously)
+                {
+                    await Task.Delay(25).ConfigureAwait(false);
+                }
+
+                return failureResult;
+            });
+
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+                    NarratorApplicationContext? contextRef = null;
+                    using var context = new NarratorApplicationContext(
+                        configPath,
+                        NullAppLogger.Instance,
+                        new StubClipboardReader("hello"),
+                        hotkey,
+                        (_, _) =>
+                        {
+                            engine = new StubSpeechEngine();
+                            return engine;
+                        },
+                        reloadStopTimeout: TimeSpan.FromSeconds(1),
+                        exitTotalTimeout: TimeSpan.FromSeconds(1),
+                        resourceHealthChecker: checker,
+                        showErrorDialog: (title, message) =>
+                        {
+                            dialogTitle = title;
+                            dialogMessage = message;
+                            iconWasRedWhenDialogShown = contextRef!.IsErrorIconActive;
+                            tooltipWhenDialogShown = contextRef.CurrentTooltip;
+                        });
+                    contextRef = context;
+
+                    Application.Run(context);
+                }
+                catch (Exception ex)
+                {
+                    threadFailure = ex;
+                }
+            });
+
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+            Assert.True(thread.Join(TimeSpan.FromSeconds(10)), "Application.Run did not exit after fatal startup dialog.");
+            Assert.Null(threadFailure);
+
+            Assert.Equal("Narrator - Resource Check Failed", dialogTitle);
+            Assert.Contains("Primary", dialogMessage, StringComparison.Ordinal);
+            Assert.Contains("southeastasia", dialogMessage, StringComparison.Ordinal);
+            Assert.Contains("HTTP 401", dialogMessage, StringComparison.Ordinal);
+            Assert.True(iconWasRedWhenDialogShown);
+            Assert.Equal("Narrator - Primary: Auth error", tooltipWhenDialogShown);
+            Assert.False(hotkey.IsRegistered);
+            Assert.NotNull(engine);
+            Assert.True(engine!.Disposed);
+            Assert.Equal(0, engine.PreconnectCalls);
+        }
+        finally
+        {
+            File.Delete(configPath);
+        }
+    }
+
+    [Fact]
+    public void StartupHealthCheck_WhenExitRequestedWhileChecking_CancelsWithoutDialogAndDisposesEngine()
+    {
+        string configPath = WriteTempConfig("key-v1");
+        try
+        {
+            RunOnWinFormsStaThread(async () =>
+            {
+                var hotkey = new FakeGlobalHotkey();
+                StubSpeechEngine? engine = null;
+                bool dialogShown = false;
+                var checkStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var checkCanceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                var checker = new StubResourceHealthChecker(async (_, _, _, ct) =>
+                {
+                    checkStarted.TrySetResult();
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(30), ct);
+                        return new ResourceHealthCheckResult(IsHealthy: true);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        checkCanceled.TrySetResult();
+                        throw;
+                    }
+                });
+
+                using var context = new NarratorApplicationContext(
+                    configPath,
+                    NullAppLogger.Instance,
+                    new StubClipboardReader("hello"),
+                    hotkey,
+                    (_, _) =>
+                    {
+                        engine = new StubSpeechEngine();
+                        return engine;
+                    },
+                    reloadStopTimeout: TimeSpan.FromSeconds(1),
+                    exitTotalTimeout: TimeSpan.FromSeconds(2),
+                    resourceHealthChecker: checker,
+                    showErrorDialog: (_, _) => dialogShown = true);
+
+                await checkStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(context.IsCheckingIconActive);
+
+                await context.ExitApplicationAsync();
+                await checkCanceled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await context.StartupTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.False(dialogShown);
+                Assert.NotNull(engine);
+                Assert.True(engine!.Disposed);
+                Assert.Equal(0, engine.PreconnectCalls);
+            });
+        }
+        finally
+        {
+            File.Delete(configPath);
+        }
+    }
+
+    [Fact]
+    public void ReloadHealthCheck_WhenResourceFails_TurnsRedShowsDialogAndExitsCleanly()
+    {
+        string configPath = WriteTempConfig("key-v1");
+        try
+        {
+            RunOnWinFormsStaThread(async () =>
+            {
+                var hotkey = new FakeGlobalHotkey();
+                var createdEngines = new List<StubSpeechEngine>();
+                int checkCalls = 0;
+                var reloadCheckStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseReloadCheck = new TaskCompletionSource<ResourceHealthCheckResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                string? dialogTitle = null;
+                string? dialogMessage = null;
+                bool iconWasRedWhenDialogShown = false;
+                string? tooltipWhenDialogShown = null;
+                bool hotkeyRegisteredWhenDialogShown = true;
+
+                var checker = new StubResourceHealthChecker((cfg, _, onChecking, _) =>
+                {
+                    int call = Interlocked.Increment(ref checkCalls);
+                    if (call == 1)
+                    {
+                        return Task.FromResult(new ResourceHealthCheckResult(IsHealthy: true));
+                    }
+
+                    onChecking?.Invoke(cfg.Resources[0]);
+                    reloadCheckStarted.TrySetResult();
+                    return releaseReloadCheck.Task;
+                });
+
+                NarratorApplicationContext? contextRef = null;
+                using var context = new NarratorApplicationContext(
+                    configPath,
+                    NullAppLogger.Instance,
+                    new StubClipboardReader("hello"),
+                    hotkey,
+                    (_, _) =>
+                    {
+                        var eng = new StubSpeechEngine();
+                        createdEngines.Add(eng);
+                        return eng;
+                    },
+                    reloadStopTimeout: TimeSpan.FromSeconds(1),
+                    exitTotalTimeout: TimeSpan.FromSeconds(2),
+                    resourceHealthChecker: checker,
+                    showErrorDialog: (title, message) =>
+                    {
+                        dialogTitle = title;
+                        dialogMessage = message;
+                        iconWasRedWhenDialogShown = contextRef!.IsErrorIconActive;
+                        tooltipWhenDialogShown = contextRef.CurrentTooltip;
+                        hotkeyRegisteredWhenDialogShown = hotkey.IsRegistered;
+                    });
+                contextRef = context;
+
+                Assert.Single(createdEngines);
+                Assert.True(hotkey.IsRegistered);
+                Assert.Equal("Narrator", context.CurrentTooltip);
+
+                File.WriteAllText(
+                    configPath,
+                    """
+                    {
+                      "azureSpeech": {
+                        "region": "southeastasia",
+                        "resources": [
+                          { "name": "Primary", "key": "key-v1" },
+                          { "name": "Backup", "key": "key-v2", "region": "eastasia" }
+                        ]
+                      }
+                    }
+                    """);
+
+                Task reloadTask = context.ReloadConfigurationAsync();
+                await reloadCheckStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.True(context.IsCheckingIconActive);
+                Assert.Equal("Narrator - Checking (Primary)", context.CurrentTooltip);
+                Assert.False(context.IsReloadMenuEnabled);
+
+                releaseReloadCheck.TrySetResult(new ResourceHealthCheckResult(
+                    IsHealthy: false,
+                    FailedResourceName: "Backup",
+                    FailedResourceRegion: "eastasia",
+                    FailureReason: "Voice 'zh-CN-Xiaoxiao2:DragonHDFlashLatestNeural' is unavailable in region 'eastasia' (HTTP 400).",
+                    ShortStatus: "Voice error",
+                    HttpStatusCode: 400));
+
+                await reloadTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.Equal("Narrator - Resource Check Failed", dialogTitle);
+                Assert.Contains("Backup", dialogMessage, StringComparison.Ordinal);
+                Assert.Contains("eastasia", dialogMessage, StringComparison.Ordinal);
+                Assert.True(iconWasRedWhenDialogShown);
+                Assert.Equal("Narrator - Backup: Voice error", tooltipWhenDialogShown);
+                Assert.False(hotkeyRegisteredWhenDialogShown);
+                Assert.Equal(2, createdEngines.Count);
+                Assert.True(createdEngines[0].Disposed, "Previous engine should be disposed on exit.");
+                Assert.True(createdEngines[1].Disposed, "Unused replacement engine should be disposed when check fails.");
+                Assert.Equal(0, createdEngines[1].PreconnectCalls);
+            });
+        }
+        finally
+        {
+            File.Delete(configPath);
+        }
+    }
+
+    [Fact]
+    public void ReloadHealthCheck_WhenHealthy_TransitionsYellowToBlueAndCommitsReplacementEngine()
+    {
+        string configPath = WriteTempConfig("key-v1");
+        try
+        {
+            RunOnWinFormsStaThread(async () =>
+            {
+                var hotkey = new FakeGlobalHotkey();
+                var createdEngines = new List<StubSpeechEngine>();
+                int checkCalls = 0;
+                var reloadCheckStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseReloadCheck = new TaskCompletionSource<ResourceHealthCheckResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                var checker = new StubResourceHealthChecker((_, _, _, _) =>
+                {
+                    int call = Interlocked.Increment(ref checkCalls);
+                    if (call == 1)
+                    {
+                        return Task.FromResult(new ResourceHealthCheckResult(IsHealthy: true));
+                    }
+
+                    reloadCheckStarted.TrySetResult();
+                    return releaseReloadCheck.Task;
+                });
+
+                using var context = new NarratorApplicationContext(
+                    configPath,
+                    NullAppLogger.Instance,
+                    new StubClipboardReader("hello"),
+                    hotkey,
+                    (_, _) =>
+                    {
+                        var eng = new StubSpeechEngine();
+                        createdEngines.Add(eng);
+                        return eng;
+                    },
+                    reloadStopTimeout: TimeSpan.FromSeconds(1),
+                    exitTotalTimeout: TimeSpan.FromSeconds(1),
+                    resourceHealthChecker: checker);
+
+                File.WriteAllText(
+                    configPath,
+                    """{ "azureSpeech": { "region": "eastus", "resources": [{ "name": "Primary", "key": "key-v2" }] } }""");
+
+                Task reloadTask = context.ReloadConfigurationAsync();
+                await reloadCheckStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.True(context.IsCheckingIconActive);
+                Assert.Equal("Narrator - Checking (Primary)", context.CurrentTooltip);
+                Assert.Equal(0, createdEngines[1].PreconnectCalls);
+
+                releaseReloadCheck.TrySetResult(new ResourceHealthCheckResult(IsHealthy: true));
+                await reloadTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.False(context.IsCheckingIconActive);
+                Assert.False(context.IsErrorIconActive);
+                Assert.Equal("Narrator", context.CurrentTooltip);
+                Assert.True(context.IsReloadMenuEnabled);
+                Assert.Same(createdEngines[1], context.ActiveEngine);
+                Assert.True(createdEngines[0].Disposed);
+                Assert.Equal(1, createdEngines[1].PreconnectCalls);
+            });
+        }
+        finally
+        {
+            File.Delete(configPath);
+        }
+    }
+
+    [Fact]
+    public void ReloadHealthCheck_DuringActivePlayback_DisposesOldRealEngineSoNoPreconnectRunsWhileChecking()
+    {
+        string configPath = WriteTempConfig("key-v1");
+        try
+        {
+            RunOnWinFormsStaThread(async () =>
+            {
+                var hotkey = new FakeGlobalHotkey();
+                int openCountBeforeCheck = 0;
+                int openCountDuringOrAfterCheck = 0;
+                bool inHealthCheck = false;
+                var speakStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var speakTcs = new TaskCompletionSource<SynthesizerCallResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var reloadCheckStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseReloadCheck = new TaskCompletionSource<ResourceHealthCheckResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+                int checkCalls = 0;
+                int engineCreates = 0;
+
+                var checker = new StubResourceHealthChecker((_, _, _, _) =>
+                {
+                    if (Interlocked.Increment(ref checkCalls) == 1)
+                    {
+                        return Task.FromResult(new ResourceHealthCheckResult(IsHealthy: true));
+                    }
+
+                    Volatile.Write(ref inHealthCheck, true);
+                    reloadCheckStarted.TrySetResult();
+                    return releaseReloadCheck.Task;
+                });
+
+                using var context = new NarratorApplicationContext(
+                    configPath,
+                    NullAppLogger.Instance,
+                    new StubClipboardReader("Speak during reload"),
+                    hotkey,
+                    (cfg, log) =>
+                    {
+                        Interlocked.Increment(ref engineCreates);
+                        return new AzureSpeechEngine(
+                            cfg.Resources,
+                            _ => new FakeSynthesizerAdapter(
+                                onOpen: () =>
+                                {
+                                    if (Volatile.Read(ref inHealthCheck))
+                                    {
+                                        Interlocked.Increment(ref openCountDuringOrAfterCheck);
+                                    }
+                                    else
+                                    {
+                                        Interlocked.Increment(ref openCountBeforeCheck);
+                                    }
+                                },
+                                onSpeak: _ =>
+                                {
+                                    speakStarted.TrySetResult();
+                                    return speakTcs.Task;
+                                },
+                                onStop: () =>
+                                {
+                                    speakTcs.TrySetResult(new SynthesizerCallResult(
+                                        Completed: false,
+                                        Canceled: true,
+                                        CancellationSummary: "Stopped"));
+                                    return Task.CompletedTask;
+                                }),
+                            log,
+                            preconnectJoinTimeout: TimeSpan.FromMilliseconds(200),
+                            idleReconnectBaseDelay: TimeSpan.FromMilliseconds(10));
+                    },
+                    reloadStopTimeout: TimeSpan.FromSeconds(2),
+                    exitTotalTimeout: TimeSpan.FromSeconds(1),
+                    resourceHealthChecker: checker);
+
+                // Wait for startup preconnect on engine 1.
+                await WaitUntilAsync(() => Volatile.Read(ref openCountBeforeCheck) >= 1, TimeSpan.FromSeconds(5));
+
+                // Start playback on engine 1, then trigger reload while speaking.
+                hotkey.RaisePressed();
+                await speakStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                Task reloadTask = context.ReloadConfigurationAsync();
+                await reloadCheckStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                // Give any stray post-stop or idle reconnect timers on engine 1 a chance to fire if not disposed.
+                await Task.Delay(80);
+                Assert.True(context.IsCheckingIconActive);
+                Assert.Equal(0, Volatile.Read(ref openCountDuringOrAfterCheck));
+
+                // Complete reload health check -> replacement engine 2 now preconnects.
+                Volatile.Write(ref inHealthCheck, false);
+                releaseReloadCheck.TrySetResult(new ResourceHealthCheckResult(IsHealthy: true));
+                await reloadTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+                await WaitUntilAsync(() => Volatile.Read(ref openCountBeforeCheck) >= 2, TimeSpan.FromSeconds(5));
+                Assert.Equal(0, Volatile.Read(ref openCountDuringOrAfterCheck));
+            });
+        }
+        finally
+        {
+            File.Delete(configPath);
+        }
+    }
+
+    private sealed class FakeSynthesizerAdapter(
+        Action onOpen,
+        Func<string, Task<SynthesizerCallResult>> onSpeak,
+        Func<Task> onStop) : ISpeechSynthesizerAdapter
+    {
+        public event Action? Connected;
+        public event Action? Disconnected;
+
+        public void OpenConnection()
+        {
+            onOpen();
+            Connected?.Invoke();
+        }
+
+        public Task<SynthesizerCallResult> SpeakSsmlAsync(string ssml) => onSpeak(ssml);
+
+        public Task StopSpeakingAsync() => onStop();
+
+        public void Dispose()
+        {
+            Disconnected?.Invoke();
+        }
+    }
+
+    private sealed class StubResourceHealthChecker(
+        Func<AzureSpeechConfig, string, Action<AzureSpeechResourceConfig>?, CancellationToken, Task<ResourceHealthCheckResult>> onCheck)
+        : IResourceHealthChecker
+    {
+        public Task<ResourceHealthCheckResult> CheckAllAsync(
+            AzureSpeechConfig config,
+            string ssmlLang,
+            Action<AzureSpeechResourceConfig>? onCheckingResource,
+            CancellationToken cancellationToken)
+            => onCheck(config, ssmlLang, onCheckingResource, cancellationToken);
+    }
+
     private sealed class StubAudioPlayer(Func<byte[], CancellationToken, Task<bool>> onPlay) : IAudioPlayer
     {
         public bool CanPlayWav(byte[] wavData) => wavData.Length > 0;
@@ -783,6 +1416,7 @@ public sealed class NarratorApplicationContextTests
 
         public bool Disposed { get; private set; }
         public int PreconnectCalls { get; private set; }
+        public string? ActiveFallbackResourceName { get; set; }
 
         public void Preconnect() => PreconnectCalls++;
 

@@ -79,6 +79,7 @@ narrator/
 │       │   ├── NativeMethods.cs
 │       │   └── GlobalHotkeyWindow.cs
 │       ├── Speech/
+│       │   ├── AzureResourceHealthChecker.cs
 │       │   └── AzureSpeechEngine.cs
 │       └── UI/
 │           └── TrayIconFactory.cs
@@ -96,6 +97,7 @@ narrator/
         ├── Narrator.App.Tests.csproj
         ├── GlobalHotkeyWindowTests.cs
         ├── TrayIconFactoryTests.cs
+        ├── AzureResourceHealthCheckerTests.cs
         ├── AzureSpeechEngineTests.cs
         ├── NarratorApplicationContextTests.cs
         └── WinMmAudioPlayerTests.cs
@@ -146,19 +148,27 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
 
 - `NarratorApplicationContext` inherits from `System.Windows.Forms.ApplicationContext` and never creates a visible `Form`.
 - It creates a `NotifyIcon` with programmatically generated 32x32 icons (`TrayIconFactory`, converted via `GetHicon` with `DestroyIcon` cleanup of the temporary native handle after cloning) and a `ContextMenuStrip` containing two items: **Reload configuration** and **Exit**.
-- Idle (blue), active-speaking (green), and non-transient error/alert (red) `Icon` instances are pre-created once on startup and swapped on the UI thread via the captured `SynchronizationContext`.
+- Idle (blue), active-speaking (green), resource-checking (amber yellow `#D97706`), and non-transient error/alert (red) `Icon` instances are pre-created once on startup and swapped on the UI thread via the captured `SynchronizationContext`.
 - Tray icon and tooltip text (capped to WinForms' 63-character limit) are updated exclusively on the UI thread by reading live coordinator state and alert status in priority order:
-  1. Red + `Narrator - Config error` when no valid configuration is loaded (hides without clearing any underlying playback alert).
-  2. Red + `Narrator - Hotkey error` when configuration is valid but hotkey registration failed (hides without clearing any underlying playback alert).
-  3. Green + `Narrator - Speaking` when `PlaybackState` is `Preparing` or `Speaking` (immediate visual feedback on hotkey trigger).
-  4. Red + `Narrator - Quota exceeded`, `Narrator - Quota or access error`, `Narrator - Auth error`, or `Narrator - Rate or quota limit` when `PlaybackState` is `Idle` or `Stopping` with a latched non-transient `SpeechAlertKind`.
-  5. Blue + `Narrator` when `PlaybackState` is `Idle` or `Stopping` with valid config, registered hotkey, and no active alert (including after transient network or server timeouts).
+  1. Yellow + `Narrator - Checking (<resourceName>)` while startup or reload resource health checks are in progress.
+  2. Red + `Narrator - <resourceName>: <shortStatus>` when a startup or reload resource health check fails (preceding the fatal error dialog and exit).
+  3. Red + `Narrator - Config error` when no valid configuration is loaded (hides without clearing any underlying playback alert).
+  4. Red + `Narrator - Hotkey error` when configuration is valid but hotkey registration failed (hides without clearing any underlying playback alert).
+  5. Green + `Narrator - Speaking` when `PlaybackState` is `Preparing` or `Speaking` (immediate visual feedback on hotkey trigger).
+  6. Red + `Narrator - Quota exceeded`, `Narrator - Quota or access error`, `Narrator - Auth error`, or `Narrator - Rate or quota limit` when `PlaybackState` is `Idle` or `Stopping` with a latched non-transient `SpeechAlertKind`.
+  7. Blue + `Narrator` (or `Narrator (<resourceName>)` when failover has switched away from the primary resource) when `PlaybackState` is `Idle` or `Stopping` with valid config, registered hotkey, and no active alert (including after transient network or server timeouts).
 - All UI callbacks check a `_disposed` flag on the UI thread before touching `NotifyIcon` or menu items so late background notifications never access disposed WinForms controls.
 - All `async void` WinForms event handlers (hotkey press, **Reload configuration**, and **Exit**) wrap their entire body in `try/catch` to log unexpected exceptions and keep the message pump alive.
 - **Lifecycle gate and shutdown cancellation**:
-  - A `SemaphoreSlim(1, 1)` (`_lifecycleGate`), a `_isExiting` flag, and a `_shutdownCts` (`CancellationTokenSource`) serialize **Reload configuration** and **Exit**, while `PlaybackCoordinator.PauseAdmission()` prevents new playback from starting during reload or exit.
-  - Duplicate **Reload configuration** clicks while a reload is already in progress are ignored, and the menu item is disabled while reloading.
-  - Triggering **Exit** immediately sets `_isExiting = true` and cancels `_shutdownCts`, interrupting any in-flight reload wait so Exit never blocks behind reload's stop timeout.
+  - A `SemaphoreSlim(1, 1)` (`_lifecycleGate`), a `_isExiting` flag, and a `_shutdownCts` (`CancellationTokenSource`) serialize startup health checking, **Reload configuration**, and **Exit**, while `PlaybackCoordinator.PauseAdmission()` prevents new playback from starting during health checking, reload, or exit.
+  - Duplicate **Reload configuration** clicks while a startup check or reload is already in progress are ignored, and the menu item is disabled while checking or reloading.
+  - Triggering **Exit** immediately sets `_isExiting = true` and cancels `_shutdownCts`, interrupting any in-flight health check or reload wait so Exit never blocks behind retries or reload's stop timeout.
+- **Startup and reload resource health check (`AzureResourceHealthChecker`)**:
+  - Whenever `config.json` parses cleanly on startup or **Reload configuration**, `NarratorApplicationContext` runs a blocking-admission health check over all configured `azureSpeech.resources` in priority order before committing the configuration, registering/activating the hotkey for playback, or starting `Preconnect()`.
+  - The WinForms message pump remains active via `async/await` so the yellow checking icon and tooltip stay responsive and **Exit** remains available to cancel in-flight retries.
+  - Each resource is probed via `POST https://<region>.tts.speech.microsoft.com/cognitiveservices/v1` using zero-billable-character SSML (`<speak version="1.0" xml:lang="..."><voice name="..."></voice></speak>`), validating subscription key, region, configured voice availability, and gateway access without consuming TTS character quota.
+  - Deterministic errors (`401`, `403`, `429`, `400`, or other non-408 `4xx`) fail immediately without retry; transient network errors (DNS/socket exceptions, 5-second per-attempt timeout, `408`, or `5xx`) automatically retry twice with `2s` and `4s` backoff (3 attempts total) before failing.
+  - Checking stops immediately at the first unavailable resource; the tray icon turns red, a modal error dialog reports the failed resource name, region, and reason, and Narrator exits cleanly after the user clicks **OK**.
 - **Startup with missing or invalid `config.json`**:
   - The app starts in the tray with tooltip `Narrator - Config error` and writes validation errors to `narrator.log`.
   - The user can edit `config.json` and select **Reload configuration**, or select **Exit**.
@@ -168,9 +178,11 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
   3. Construct the replacement `AzureSpeechEngine` before mutating any live state so configuration or SDK initialization failures abort cleanly without touching the active hotkey or engine.
   4. Pause new playback admission on `PlaybackCoordinator` and call `StopAndWaitAsync(reloadStopTimeout, _shutdownCts.Token)` (default `5 seconds`).
   5. If stopping times out or `_isExiting` is `true`, dispose the unused replacement engine, log the reason, leave the active engine untouched (on timeout), and abort the reload.
-  6. Update hotkey registration whenever `!hotkeyWindow.IsRegistered` or the parsed `HotkeyChord` changed; if registering the new hotkey fails, attempt to restore the previous hotkey (if one was registered) and log the Win32 error code.
-  7. Commit the new configuration and replacement `AzureSpeechEngine` into `PlaybackCoordinator`, trigger background `Preconnect()` on the newly active engine, then dispose the previous engine (which is guaranteed idle because Step 4 drained it).
-  8. In `finally`, resume playback admission (unless `_isExiting` is `true`), re-enable the **Reload configuration** menu item on the UI thread (unless exiting/disposed), refresh the tray tooltip, and release `_lifecycleGate`.
+  6. Switch the tray icon to yellow (`Narrator - Checking (<resourceName>)`), detach and dispose the already-drained previous engine so its post-stop or idle reconnects cannot run during probing, and sequentially check all configured `azureSpeech.resources` via `AzureResourceHealthChecker`.
+     If any resource fails, stop checking, dispose the unused replacement engine, unregister the hotkey, switch the tray icon to red, release `_lifecycleGate`, show the modal error dialog, and exit cleanly after confirmation.
+  7. Update hotkey registration whenever `!hotkeyWindow.IsRegistered` or the parsed `HotkeyChord` changed; if registering the new hotkey fails, attempt to restore the previous hotkey (if one was registered) and log the Win32 error code.
+  8. Commit the new configuration and replacement `AzureSpeechEngine` into `PlaybackCoordinator` and trigger background `Preconnect()` on the newly active engine.
+  9. In `finally`, resume playback admission (unless `_isExiting` or a fatal health-check exit is pending), re-enable the **Reload configuration** menu item on the UI thread (unless exiting/disposed/fatal exit pending), refresh the tray tooltip, and release `_lifecycleGate`.
 - **Bounded Exit flow**:
   1. Mark `_isExiting = true`, cancel `_shutdownCts`, disable tray menu items, unregister the global hotkey, and pause new playback admission.
   2. Compute a single total shutdown deadline (default `3 seconds`) covering `_lifecycleGate.WaitAsync(remaining)` plus `PlaybackCoordinator.StopAndWaitAsync(remaining)`.
@@ -263,7 +275,14 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
 
 ### 3.6 Azure Speech Engine (`AzureSpeechEngine`)
 
-- Wraps `Microsoft.CognitiveServices.Speech.SpeechSynthesizer` with `SpeechConfig.FromSubscription(key, region)`, `AudioConfig.FromDefaultSpeakerOutput()`, and `Connection.FromSpeechSynthesizer(synthesizer)`.
+- Wraps `Microsoft.CognitiveServices.Speech.SpeechSynthesizer` with `SpeechConfig.FromSubscription(resource.Key, resource.Region)`, `AudioConfig.FromDefaultSpeakerOutput()`, and `Connection.FromSpeechSynthesizer(synthesizer)`.
+- **Ordered multi-resource failover**:
+  - `AzureSpeechConfig.Resources` supplies one or more ordered candidate resources (`name`, `key`, and resolved `region`), starting at index `0` (highest priority) on startup and after every committed configuration reload.
+  - All candidate `SpeechConfig` objects are validated eagerly in the constructor so reload fails cleanly before mutating live state, while only the currently active resource creates a live `SpeechSynthesizer` and background pre-connect socket.
+  - When the active resource returns a non-transient alert outcome (`QuotaExceeded`, `QuotaOrAccessDenied`, `AuthenticationError`, or `RateOrQuotaLimited`) and a subsequent candidate exists, `AzureSpeechEngine` drains/disposes the failed synthesizer, advances `_activeResourceIndex` monotonically (one-way failover, never reverting automatically to an earlier resource until restart or reload), logs the transition by resource `name` (never logging keys), and retries the chunk immediately within the same `SpeakSsmlAsync` call.
+  - Transient errors (`Failed`, such as timeouts or connection drops) do not trigger failover.
+  - Only when the final candidate resource fails with a non-transient alert does `SpeakSsmlAsync` return that alert outcome to latch the red tray icon and suppress background reconnects.
+  - `ActiveFallbackResourceName` returns `null` while on the primary resource (`index == 0`) and returns the active resource `name` once failover has occurred so the idle tray tooltip displays `Narrator (<resourceName>)`.
 - **Background automatic pre-connection**:
   - `ISpeechEngine.Preconnect()` initiates an asynchronous WebSocket handshake via `Connection.Open(forContinuousRecognition: true)` on a background thread without blocking UI startup or configuration reload.
   - `NarratorApplicationContext` calls `Preconnect()` only after initial startup succeeds or after a configuration reload commits the replacement engine, never inside the engine constructor or on an aborted reload.
@@ -290,7 +309,7 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
         2. `CancellationErrorCode.AuthenticationFailure` with `"(403)"` -> `SpeechSynthesisOutcome.QuotaOrAccessDenied`; otherwise -> `SpeechSynthesisOutcome.AuthenticationError`.
         3. `CancellationErrorCode.TooManyRequests` -> `SpeechSynthesisOutcome.RateOrQuotaLimited`.
         4. All other cancellation errors (such as `ServiceTimeout`, `ServiceUnavailable`, `ServiceError`, or `BadRequest`/`ConnectionFailure` without explicit quota phrases) -> `SpeechSynthesisOutcome.Failed`.
-      - On any non-transient alert outcome (`QuotaExceeded`, `QuotaOrAccessDenied`, `AuthenticationError`, `RateOrQuotaLimited`), sets an engine-scoped `_backgroundReconnectSuppressed` flag (independent of adapter lifetime), cancels pending delayed reconnects, and suppresses all background `Preconnect` / auto-reconnect entry points until a subsequent manual synthesis completes or the engine is replaced on reload.
+      - When a non-transient alert outcome (`QuotaExceeded`, `QuotaOrAccessDenied`, `AuthenticationError`, `RateOrQuotaLimited`) occurs on a non-final candidate resource while the call has not been canceled, `AzureSpeechEngine` fails over to the next candidate and retries immediately without latching suppression; only when the final candidate fails with a non-transient alert does it set the engine-scoped `_backgroundReconnectSuppressed` flag (independent of adapter lifetime), cancel pending delayed reconnects, and suppress all background `Preconnect` / auto-reconnect entry points until a subsequent manual synthesis completes or the engine is replaced on reload.
     - Unexpected exceptions thrown by SDK creation or `SpeakSsmlAsync` are caught, logged, mark `_synthesizerNeedsReset = true`, and return `SpeechSynthesisOutcome.Failed` (unless `ct.IsCancellationRequested`, in which case `CanceledByUser` is returned).
   - **Faulted synthesizer cleanup**:
     - Once `SpeakSsmlAsync` finishes draining any `_inFlightStopTask`, if `_synthesizerNeedsReset` is `true`, it disposes the faulted `_synthesizer` and `_audioConfig` immediately under `_sync` rather than leaking them until the next utterance.
@@ -312,9 +331,19 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
 ```json
 {
   "azureSpeech": {
-    "key": "YOUR_AZURE_SPEECH_KEY",
     "region": "southeastasia",
-    "voiceName": "zh-CN-Xiaoxiao2:DragonHDFlashLatestNeural"
+    "voiceName": "zh-CN-Xiaoxiao2:DragonHDFlashLatestNeural",
+    "resources": [
+      {
+        "name": "Primary",
+        "key": "YOUR_AZURE_SPEECH_KEY"
+      },
+      {
+        "name": "Backup",
+        "key": "YOUR_AZURE_SPEECH_KEY",
+        "region": "eastasia"
+      }
+    ]
   },
   "hotkey": "Ctrl+Shift+;",
   "ssml": {
@@ -486,8 +515,8 @@ Deserialization uses `System.Text.Json` with `PropertyNameCaseInsensitive = true
 
 | Field | Required | Default | Validation |
 |---|---|---|---|
-| `azureSpeech.key` | Yes | — | Non-empty, non-whitespace string; rejected if equal to `"YOUR_AZURE_SPEECH_KEY"`. |
-| `azureSpeech.region` | Yes | — | Non-empty ASCII alphanumeric/hyphen Azure region identifier (`^[a-zA-Z0-9-]+$`). |
+| `azureSpeech.resources` | Yes | — | Ordered non-empty array of Azure Speech resources (highest priority first); each item requires non-empty `name`, non-empty `key` (rejected if `"YOUR_AZURE_SPEECH_KEY"`), and optional `region` (inherits `azureSpeech.region` when omitted; at least one must be provided and match `^[a-zA-Z0-9-]+$`). Unmapped keys directly under `azureSpeech` (such as legacy `key`) are rejected. |
+| `azureSpeech.region` | Conditional | — | Optional default ASCII alphanumeric/hyphen Azure region identifier (`^[a-zA-Z0-9-]+$`); required unless every entry in `azureSpeech.resources` specifies its own `region`. |
 | `azureSpeech.voiceName` | No | `"zh-CN-XiaoxiaoMultilingualNeural"` | Non-empty, max length 256, no whitespace, no XML-invalid control characters, and no unpaired UTF-16 surrogates (allows Azure voice names containing `:`, e.g., `en-US-Ava:DragonHDLatestNeural`; XML attribute serialization provides escaping). |
 | `hotkey` | No | `"Ctrl+Shift+;"` | Must parse via `HotkeyParser`. |
 | `ssml.lang` | No | First two `-`-separated tokens of `voiceName` (e.g., `zh-CN`), fallback `"zh-CN"` | Valid BCP-47-like language tag (`^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$`), max length 64. |
@@ -560,13 +589,14 @@ Splitting algorithm:
 ## 6. Error Handling and Diagnostics
 
 - Normal operation produces no modal dialogs or toast/balloon popups.
-- `FileAppLogger` writes timestamped UTF-8 lines (`[yyyy-MM-dd HH:mm:ss.fff] [LEVEL] message`) to `narrator.log` in `AppContext.BaseDirectory`, rotates to `narrator.log.1` when size exceeds 1 MB, synchronizes writes with a lock, swallows file I/O exceptions, and never logs `azureSpeech.key`.
+- `FileAppLogger` writes timestamped UTF-8 lines (`[yyyy-MM-dd HH:mm:ss.fff] [LEVEL] message`) to `narrator.log` in `AppContext.BaseDirectory`, rotates to `narrator.log.1` when size exceeds 1 MB, synchronizes writes with a lock, swallows file I/O exceptions, and never logs any `azureSpeech.resources[].key`.
 - Failure handling summary:
   - Missing or invalid `config.json` at startup -> stay running in tray with `Narrator - Config error` tooltip and logged validation details.
   - Invalid `config.json` on reload -> keep previous valid config active, log errors.
+  - Startup or reload Azure Speech resource health check failure -> stop at the first unavailable resource, turn the tray icon red, log the reason, display a modal error dialog identifying the failed resource, and exit cleanly after confirmation.
   - Reload stop timeout or replacement engine construction failure -> abort reload, keep existing engine and hotkey consistent, resume admission, log warning/error.
   - Hotkey registration failure -> log Win32 error code and chord string, restore previous hotkey on reload when possible, show `Narrator - Hotkey error` tooltip if no hotkey is registered.
-  - Azure synthesis error or thrown exception -> log `CancellationReason`/`ErrorCode`/`ErrorDetails` or exception details, abort remaining chunks for the current session, dispose faulted synthesizer once drained, and return to `Idle`.
+  - Azure synthesis error or thrown exception -> log `CancellationReason`/`ErrorCode`/`ErrorDetails` or exception details and dispose the faulted synthesizer once drained; on a non-transient alert with remaining candidate resources, fail over immediately to the next candidate within the same call, otherwise abort remaining chunks for the current session (latching the red tray alert when the final candidate fails non-transiently) and return to `Idle`.
   - Regex timeout -> log rule name/index and skip the timed-out rule without freezing the UI thread.
   - Unhandled exceptions in `async void` tray or hotkey handlers -> caught at the handler boundary, logged, and never allowed to crash the WinForms message loop.
 
@@ -612,7 +642,9 @@ Splitting algorithm:
 - `dotnet build Narrator.sln` succeeds with zero warnings and zero errors.
 - `dotnet test Narrator.sln` passes all unit tests and automated Windows integration tests:
   - `GlobalHotkeyWindow` real Win32 `RegisterHotKey`/`UnregisterHotKey` registration, duplicate conflict detection, and recovery on Windows.
-  - `TrayIconFactory` icon generation and clean disposal without handle leaks.
+  - `TrayIconFactory` icon generation (blue idle, green speaking, yellow checking, red error) and clean disposal without handle leaks.
+  - `AzureResourceHealthChecker` sequential empty-`<voice>` SSML probing, deterministic fail-fast stop on `401`/`403`/`429`/`400`, transient backoff retries on `408`/`5xx`/network/timeout, and cancellation propagation.
+  - `NarratorApplicationContext` yellow checking icon, hotkey/reload/preconnect blocking during health check, red icon + fatal error dialog + clean exit on startup or reload failure, and clean cancellation on **Exit**.
   - `AzureSpeechEngine` cancellation-before-start, disposal safety, and invalid-credentials/failure cleanup (without requiring live subscription secrets).
 - Manual end-to-end verification checklist (when running with a valid `config.json` and Windows audio output):
   - Tray-only startup with no main window and single-instance exit on second launch.

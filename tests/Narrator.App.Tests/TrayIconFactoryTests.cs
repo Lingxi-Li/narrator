@@ -38,6 +38,36 @@ public sealed class TrayIconFactoryTests
     }
 
     [Fact]
+    public void CreateCheckingIcon_ReturnsValid32x32AmberYellowIconDistinctFromOtherIcons()
+    {
+        using Icon defaultIcon = TrayIconFactory.CreateDefaultIcon();
+        using Icon speakingIcon = TrayIconFactory.CreateSpeakingIcon();
+        using Icon checkingIcon = TrayIconFactory.CreateCheckingIcon();
+        using Icon errorIcon = TrayIconFactory.CreateErrorIcon();
+
+        Assert.Equal(32, checkingIcon.Width);
+        Assert.Equal(32, checkingIcon.Height);
+        Assert.NotEqual(IntPtr.Zero, checkingIcon.Handle);
+
+        using Bitmap defaultBitmap = defaultIcon.ToBitmap();
+        using Bitmap speakingBitmap = speakingIcon.ToBitmap();
+        using Bitmap checkingBitmap = checkingIcon.ToBitmap();
+        using Bitmap errorBitmap = errorIcon.ToBitmap();
+
+        Color defaultPixel = defaultBitmap.GetPixel(16, 4);
+        Color speakingPixel = speakingBitmap.GetPixel(16, 4);
+        Color checkingPixel = checkingBitmap.GetPixel(16, 4);
+        Color errorPixel = errorBitmap.GetPixel(16, 4);
+
+        Assert.True(
+            checkingPixel.R > checkingPixel.G && checkingPixel.G > checkingPixel.B,
+            $"Expected amber-yellow checking background pixel, got {checkingPixel}.");
+        Assert.NotEqual(defaultPixel, checkingPixel);
+        Assert.NotEqual(speakingPixel, checkingPixel);
+        Assert.NotEqual(errorPixel, checkingPixel);
+    }
+
+    [Fact]
     public void CreateErrorIcon_ReturnsValid32x32RedIconDistinctFromDefaultAndSpeaking()
     {
         using Icon defaultIcon = TrayIconFactory.CreateDefaultIcon();

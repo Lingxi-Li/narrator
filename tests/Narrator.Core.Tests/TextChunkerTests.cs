@@ -17,9 +17,9 @@ public sealed class TextChunkerTests
         string json = $$"""
             {
               "azureSpeech": {
-                "key": "test-key",
                 "region": "eastus",
-                "voiceName": "{{voiceName}}"
+                "voiceName": "{{voiceName}}",
+                "resources": [{ "name": "Primary", "key": "test-key" }]
               },
               "ssml": {
                 "rate": "{{rate}}",
@@ -103,8 +103,7 @@ public sealed class TextChunkerTests
         {
             AzureSpeech = new AzureSpeechConfig
             {
-                Key = "k",
-                Region = "eastus",
+                Resources = [new AzureSpeechResourceConfig { Name = "Primary", Key = "k", Region = "eastus" }],
                 VoiceName = new string('v', TextChunker.MaxSsmlUtf8Bytes),
             },
             Hotkey = new HotkeyChord(HotkeyModifiers.Control, (uint)'A', "Ctrl+A"),

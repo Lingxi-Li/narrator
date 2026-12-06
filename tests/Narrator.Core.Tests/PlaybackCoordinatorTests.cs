@@ -12,8 +12,8 @@ public sealed class PlaybackCoordinatorTests
         string json = $$"""
             {
               "azureSpeech": {
-                "key": "test-key",
-                "region": "southeastasia"
+                "region": "southeastasia",
+                "resources": [{ "name": "Primary", "key": "test-key" }]
               },
               "ssml": {
                 "maxChunkLength": {{maxChunkLength}}
@@ -841,6 +841,7 @@ public sealed class PlaybackCoordinatorTests
 
         public List<string> ReceivedSsml { get; } = [];
         public int StopCalls => Volatile.Read(ref _stopCalls);
+        public string? ActiveFallbackResourceName => null;
 
         public void Preconnect()
         {

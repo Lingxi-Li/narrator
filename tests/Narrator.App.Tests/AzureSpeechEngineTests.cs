@@ -821,12 +821,275 @@ public sealed class AzureSpeechEngineTests
     }
 
     [Fact]
+    public async Task MultiResourceFailover_SwitchesOneWayOnNonTransientError_AndOnlyTurnsAlertWhenAllExhausted()
+    {
+        AzureSpeechResourceConfig[] resources =
+        [
+            new() { Name = "Primary", Key = "k1", Region = "southeastasia" },
+            new() { Name = "Backup-1", Key = "k2", Region = "eastasia" },
+            new() { Name = "Backup-2", Key = "k3", Region = "eastus" },
+        ];
+
+        var speakOrder = new List<int>();
+        var openOrder = new List<int>();
+        var adaptersByResource = new Dictionary<int, FakeSynthesizerAdapter>();
+        var primaryOpen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var backup2IdleReconnect = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int backup1Calls = 0;
+
+        using var engine = new AzureSpeechEngine(
+            resources,
+            resourceIndex =>
+            {
+                var adapter = new FakeSynthesizerAdapter(
+                    onOpenConnection: () =>
+                    {
+                        lock (openOrder)
+                        {
+                            openOrder.Add(resourceIndex);
+                        }
+
+                        if (resourceIndex == 0)
+                        {
+                            primaryOpen.TrySetResult();
+                        }
+                        else if (resourceIndex == 2)
+                        {
+                            backup2IdleReconnect.TrySetResult();
+                        }
+                    },
+                    onSpeak: _ =>
+                    {
+                        lock (speakOrder)
+                        {
+                            speakOrder.Add(resourceIndex);
+                        }
+
+                        return resourceIndex switch
+                        {
+                            // Primary fails with QuotaExceeded -> fails over immediately to Backup-1.
+                            0 => Task.FromResult(new SynthesizerCallResult(
+                                Completed: false,
+                                Canceled: true,
+                                CancellationSummary: "Quota exceeded",
+                                CancellationReason: CancellationReason.Error,
+                                ErrorCode: CancellationErrorCode.Forbidden,
+                                ErrorDetails: "Out of call volume quota")),
+                            // Backup-1 succeeds on first call, then fails with 403 on second call -> fails over to Backup-2.
+                            1 => Interlocked.Increment(ref backup1Calls) == 1
+                                ? Task.FromResult(new SynthesizerCallResult(Completed: true, Canceled: false, CancellationSummary: null))
+                                : Task.FromResult(new SynthesizerCallResult(
+                                    Completed: false,
+                                    Canceled: true,
+                                    CancellationSummary: "HTTP 403",
+                                    CancellationReason: CancellationReason.Error,
+                                    ErrorCode: CancellationErrorCode.AuthenticationFailure,
+                                    ErrorDetails: "WebSocket upgrade failed: Authentication error (403).")),
+                            // Backup-2 succeeds on first call, then fails with 429 on second call (all exhausted).
+                            _ => speakOrder.Count(i => i == 2) == 1
+                                ? Task.FromResult(new SynthesizerCallResult(Completed: true, Canceled: false, CancellationSummary: null))
+                                : Task.FromResult(new SynthesizerCallResult(
+                                    Completed: false,
+                                    Canceled: true,
+                                    CancellationSummary: "HTTP 429",
+                                    CancellationReason: CancellationReason.Error,
+                                    ErrorCode: CancellationErrorCode.TooManyRequests,
+                                    ErrorDetails: "WebSocket upgrade failed: Too many requests (429).")),
+                        };
+                    });
+                adaptersByResource[resourceIndex] = adapter;
+                return adapter;
+            },
+            NullAppLogger.Instance,
+            idleReconnectBaseDelay: TimeSpan.FromMilliseconds(15));
+
+        // Preconnect only warms Primary (index 0), never standby backups.
+        engine.Preconnect();
+        await primaryOpen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        adaptersByResource[0].RaiseConnected();
+        Assert.Equal([0], openOrder);
+        Assert.Null(engine.ActiveFallbackResourceName);
+
+        // 1. Utterance #1: Primary hits Forbidden -> same-call failover to Backup-1 -> succeeds!
+        SpeechChunkResult r1 = await engine.SpeakSsmlAsync("<speak>1</speak>", CancellationToken.None);
+        Assert.Equal(SpeechSynthesisOutcome.Completed, r1.Outcome);
+        Assert.Equal([0, 1], speakOrder);
+        Assert.True(adaptersByResource[0].Disposed);
+        Assert.Equal("Backup-1", engine.ActiveFallbackResourceName);
+
+        // 2. Utterance #2: stays on Backup-1 (one-way, never retries Primary), Backup-1 hits 403 -> fails over to Backup-2 -> succeeds!
+        SpeechChunkResult r2 = await engine.SpeakSsmlAsync("<speak>2</speak>", CancellationToken.None);
+        Assert.Equal(SpeechSynthesisOutcome.Completed, r2.Outcome);
+        Assert.Equal([0, 1, 1, 2], speakOrder);
+        Assert.True(adaptersByResource[1].Disposed);
+        Assert.Equal("Backup-2", engine.ActiveFallbackResourceName);
+
+        // Idle disconnect on active Backup-2 triggers background reconnect on Backup-2 (not Primary).
+        adaptersByResource[2].RaiseConnected();
+        adaptersByResource[2].RaiseDisconnected();
+        await backup2IdleReconnect.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        adaptersByResource[2].RaiseConnected();
+        Assert.Contains(2, openOrder);
+
+        // 3. Utterance #3: final resource Backup-2 hits 429 -> returns RateOrQuotaLimited and suppresses background reconnect.
+        SpeechChunkResult r3 = await engine.SpeakSsmlAsync("<speak>3</speak>", CancellationToken.None);
+        Assert.Equal(SpeechSynthesisOutcome.RateOrQuotaLimited, r3.Outcome);
+        Assert.Equal("Backup-2", engine.ActiveFallbackResourceName);
+
+        int openCountBeforePreconnect = openOrder.Count;
+        engine.Preconnect();
+        await Task.Delay(60);
+        Assert.Equal(openCountBeforePreconnect, openOrder.Count);
+    }
+
+    [Fact]
+    public async Task MultiResourceFailover_TransientFailureOnPrimary_DoesNotFailOverToBackup()
+    {
+        AzureSpeechResourceConfig[] resources =
+        [
+            new() { Name = "Primary", Key = "k1", Region = "southeastasia" },
+            new() { Name = "Backup", Key = "k2", Region = "eastasia" },
+        ];
+
+        var calledIndices = new List<int>();
+
+        using var engine = new AzureSpeechEngine(
+            resources,
+            resourceIndex => new FakeSynthesizerAdapter(
+                onSpeak: _ =>
+                {
+                    calledIndices.Add(resourceIndex);
+                    return Task.FromResult(new SynthesizerCallResult(
+                        Completed: false,
+                        Canceled: true,
+                        CancellationSummary: "Timeout",
+                        CancellationReason: CancellationReason.Error,
+                        ErrorCode: CancellationErrorCode.ServiceTimeout,
+                        ErrorDetails: "Timeout while synthesizing."));
+                }),
+            NullAppLogger.Instance);
+
+        SpeechChunkResult result = await engine.SpeakSsmlAsync("<speak>hi</speak>", CancellationToken.None);
+
+        Assert.Equal(SpeechSynthesisOutcome.Failed, result.Outcome);
+        Assert.Equal([0], calledIndices);
+        Assert.Null(engine.ActiveFallbackResourceName);
+    }
+
+    [Fact]
+    public async Task MultiResourceFailover_StopRequestedDuringFailedAdapterDisposal_AbortsFailoverWithoutStartingBackup()
+    {
+        AzureSpeechResourceConfig[] resources =
+        [
+            new() { Name = "Primary", Key = "k1", Region = "southeastasia" },
+            new() { Name = "Backup", Key = "k2", Region = "eastasia" },
+        ];
+
+        var calledIndices = new List<int>();
+        var backupPreconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        AzureSpeechEngine? engine = null;
+
+        engine = new AzureSpeechEngine(
+            resources,
+            resourceIndex => new FakeSynthesizerAdapter(
+                onOpenConnection: () =>
+                {
+                    if (resourceIndex == 1)
+                    {
+                        backupPreconnected.TrySetResult();
+                    }
+                },
+                onSpeak: _ =>
+                {
+                    calledIndices.Add(resourceIndex);
+                    return Task.FromResult(new SynthesizerCallResult(
+                        Completed: false,
+                        Canceled: true,
+                        CancellationSummary: "Quota exceeded",
+                        CancellationReason: CancellationReason.Error,
+                        ErrorCode: CancellationErrorCode.Forbidden,
+                        ErrorDetails: "Out of call volume quota"));
+                },
+                onDispose: () =>
+                {
+                    // Simulate StopAsync() arriving while the failed Primary adapter is being disposed before Backup starts.
+                    if (resourceIndex == 0)
+                    {
+                        engine!.StopAsync().GetAwaiter().GetResult();
+                    }
+                }),
+            NullAppLogger.Instance);
+
+        using (engine)
+        {
+            SpeechChunkResult result = await engine.SpeakSsmlAsync("<speak>hi</speak>", CancellationToken.None);
+
+            Assert.Equal(SpeechSynthesisOutcome.CanceledByUser, result.Outcome);
+            Assert.Equal([0], calledIndices);
+            Assert.Equal("Backup", engine.ActiveFallbackResourceName);
+
+            // Background reconnect must NOT be suppressed because Backup was never exhausted.
+            engine.Preconnect();
+            await backupPreconnected.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
+    public async Task MultiResourceFailover_TokenCanceledDuringNonTransientFailure_ReturnsCanceledWithoutSuppressingReconnect()
+    {
+        AzureSpeechResourceConfig[] resources =
+        [
+            new() { Name = "Primary", Key = "k1", Region = "southeastasia" },
+            new() { Name = "Backup", Key = "k2", Region = "eastasia" },
+        ];
+
+        using var cts = new CancellationTokenSource();
+        var openCount = 0;
+        var openSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var engine = new AzureSpeechEngine(
+            resources,
+            _ => new FakeSynthesizerAdapter(
+                onOpenConnection: () =>
+                {
+                    Interlocked.Increment(ref openCount);
+                    openSignal.TrySetResult();
+                },
+                onSpeak: _ =>
+                {
+                    // Cancel token concurrently as Primary reports a non-canceled error payload.
+                    cts.Cancel();
+                    return Task.FromResult(new SynthesizerCallResult(
+                        Completed: false,
+                        Canceled: false,
+                        CancellationSummary: "Quota exceeded",
+                        CancellationReason: CancellationReason.Error,
+                        ErrorCode: CancellationErrorCode.Forbidden,
+                        ErrorDetails: "Out of call volume quota"));
+                }),
+            NullAppLogger.Instance);
+
+        SpeechChunkResult result = await engine.SpeakSsmlAsync("<speak>hi</speak>", cts.Token);
+
+        Assert.Equal(SpeechSynthesisOutcome.CanceledByUser, result.Outcome);
+        Assert.Null(engine.ActiveFallbackResourceName);
+
+        // Suppression must not have been latched on cancellation.
+        engine.Preconnect();
+        await openSignal.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, Volatile.Read(ref openCount));
+    }
+
+    [Fact]
     public async Task RealAzureSpeechEngine_PreCanceledTokenAndDispose_SucceedsWithoutNetworkCall()
     {
         var config = new AzureSpeechConfig
         {
-            Key = "dummy-local-key",
-            Region = "southeastasia",
+            Resources =
+            [
+                new AzureSpeechResourceConfig { Name = "Primary", Key = "dummy-local-key", Region = "southeastasia" },
+                new AzureSpeechResourceConfig { Name = "Backup", Key = "dummy-backup-key", Region = "eastasia" },
+            ],
             VoiceName = AppConfig.DefaultVoiceName,
         };
 
@@ -836,6 +1099,7 @@ public sealed class AzureSpeechEngineTests
 
         SpeechChunkResult result = await engine.SpeakSsmlAsync("<speak/>", cts.Token);
         Assert.Equal(SpeechSynthesisOutcome.CanceledByUser, result.Outcome);
+        Assert.Null(engine.ActiveFallbackResourceName);
     }
 
     private sealed class FakeSynthesizerAdapter : ISpeechSynthesizerAdapter

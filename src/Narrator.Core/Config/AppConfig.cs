@@ -22,9 +22,15 @@ public sealed class AppConfig
 
 public sealed class AzureSpeechConfig
 {
+    public required IReadOnlyList<AzureSpeechResourceConfig> Resources { get; init; }
+    public required string VoiceName { get; init; }
+}
+
+public sealed class AzureSpeechResourceConfig
+{
+    public required string Name { get; init; }
     public required string Key { get; init; }
     public required string Region { get; init; }
-    public required string VoiceName { get; init; }
 }
 
 public sealed class SsmlConfig

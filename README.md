@@ -33,8 +33,11 @@ dotnet build Narrator.sln -c Release
 
 ## Configuration Reference
 
-- `azureSpeech.key`: Required Azure AI Speech subscription key (never committed; `config.json` is excluded via `.gitignore`).
-- `azureSpeech.region`: Required Azure Speech region identifier (for example, `southeastasia`).
+- `azureSpeech.resources`: Required ordered array of Azure AI Speech resources (highest priority first; never committed because `config.json` is excluded via `.gitignore`).
+  Each entry requires `name` and `key`, with an optional `region` overriding `azureSpeech.region`.
+  On startup and **Reload configuration**, Narrator checks each configured resource in order with a zero-billable-character SSML probe while displaying a yellow tray icon (retrying transient network errors up to 3 attempts); if any resource is unavailable, checking stops at that resource, the tray icon turns red, and an error dialog exits Narrator on confirmation.
+  During playback, when the active resource hits a non-transient error (quota, 403, 401, or 429), Narrator automatically fails over one-way to the next candidate until restart or **Reload configuration**.
+- `azureSpeech.region`: Default Azure Speech region identifier (for example, `southeastasia`); optional if every entry in `azureSpeech.resources` specifies its own `region`.
 - `azureSpeech.voiceName`: Optional neural voice name (defaults to `zh-CN-XiaoxiaoMultilingualNeural`).
 - `hotkey`: Optional global hotkey chord requiring at least one modifier (defaults to `Ctrl+Shift+;`).
 - `ssml.lang`: Optional BCP-47 language tag (defaults to the locale prefix of `voiceName`).

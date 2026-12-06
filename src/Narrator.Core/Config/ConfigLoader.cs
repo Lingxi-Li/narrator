@@ -93,24 +93,75 @@ public static class ConfigLoader
         var errors = new List<string>();
 
         // Azure Speech settings
-        string key = raw.AzureSpeech?.Key?.Trim() ?? string.Empty;
-        if (string.IsNullOrWhiteSpace(key))
+        string defaultRegion = raw.AzureSpeech?.Region?.Trim() ?? string.Empty;
+        if (!string.IsNullOrWhiteSpace(defaultRegion) && !RegionPattern.IsMatch(defaultRegion))
         {
-            errors.Add("azureSpeech.key is required.");
-        }
-        else if (string.Equals(key, AppConfig.PlaceholderKey, StringComparison.OrdinalIgnoreCase))
-        {
-            errors.Add($"azureSpeech.key still contains placeholder '{AppConfig.PlaceholderKey}'.");
+            errors.Add($"azureSpeech.region '{defaultRegion}' must contain only ASCII letters, digits, and hyphens.");
         }
 
-        string region = raw.AzureSpeech?.Region?.Trim() ?? string.Empty;
-        if (string.IsNullOrWhiteSpace(region))
+        var validatedResources = new List<AzureSpeechResourceConfig>();
+        if (raw.AzureSpeech?.Resources is null || raw.AzureSpeech.Resources.Count == 0)
         {
-            errors.Add("azureSpeech.region is required.");
+            errors.Add("azureSpeech.resources must contain at least one resource.");
         }
-        else if (!RegionPattern.IsMatch(region))
+        else
         {
-            errors.Add($"azureSpeech.region '{region}' must contain only ASCII letters, digits, and hyphens.");
+            for (int i = 0; i < raw.AzureSpeech.Resources.Count; i++)
+            {
+                RawAzureSpeechResourceConfig? resource = raw.AzureSpeech.Resources[i];
+                if (resource is null)
+                {
+                    errors.Add($"azureSpeech.resources[{i}] must not be null.");
+                    continue;
+                }
+
+                string resourceName = resource.Name?.Trim() ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(resourceName))
+                {
+                    errors.Add($"azureSpeech.resources[{i}]: name is required.");
+                }
+
+                string resourceLabel = string.IsNullOrWhiteSpace(resourceName)
+                    ? $"resource #{i}"
+                    : $"'{resourceName}'";
+
+                string resourceKey = resource.Key?.Trim() ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(resourceKey))
+                {
+                    errors.Add($"azureSpeech.resources[{i}] ({resourceLabel}): key is required.");
+                }
+                else if (string.Equals(resourceKey, AppConfig.PlaceholderKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    errors.Add($"azureSpeech.resources[{i}] ({resourceLabel}): key still contains placeholder '{AppConfig.PlaceholderKey}'.");
+                }
+
+                string resourceRegion = !string.IsNullOrWhiteSpace(resource.Region)
+                    ? resource.Region.Trim()
+                    : defaultRegion;
+
+                if (string.IsNullOrWhiteSpace(resourceRegion))
+                {
+                    errors.Add($"azureSpeech.resources[{i}] ({resourceLabel}): region is required (set resource.region or azureSpeech.region).");
+                }
+                else if (!RegionPattern.IsMatch(resourceRegion))
+                {
+                    errors.Add($"azureSpeech.resources[{i}] ({resourceLabel}): region '{resourceRegion}' must contain only ASCII letters, digits, and hyphens.");
+                }
+
+                if (!string.IsNullOrWhiteSpace(resourceName)
+                    && !string.IsNullOrWhiteSpace(resourceKey)
+                    && !string.Equals(resourceKey, AppConfig.PlaceholderKey, StringComparison.OrdinalIgnoreCase)
+                    && !string.IsNullOrWhiteSpace(resourceRegion)
+                    && RegionPattern.IsMatch(resourceRegion))
+                {
+                    validatedResources.Add(new AzureSpeechResourceConfig
+                    {
+                        Name = resourceName,
+                        Key = resourceKey,
+                        Region = resourceRegion,
+                    });
+                }
+            }
         }
 
         string voiceName = string.IsNullOrWhiteSpace(raw.AzureSpeech?.VoiceName)
@@ -273,8 +324,7 @@ public static class ConfigLoader
         {
             AzureSpeech = new AzureSpeechConfig
             {
-                Key = key,
-                Region = region,
+                Resources = validatedResources,
                 VoiceName = voiceName,
             },
             Hotkey = hotkeyChord,
@@ -459,11 +509,19 @@ public static class ConfigLoader
         public RawTextProcessingConfig? TextProcessing { get; set; }
     }
 
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     private sealed class RawAzureSpeechConfig
     {
-        public string? Key { get; set; }
         public string? Region { get; set; }
         public string? VoiceName { get; set; }
+        public List<RawAzureSpeechResourceConfig?>? Resources { get; set; }
+    }
+
+    private sealed class RawAzureSpeechResourceConfig
+    {
+        public string? Name { get; set; }
+        public string? Key { get; set; }
+        public string? Region { get; set; }
     }
 
     private sealed class RawSsmlConfig

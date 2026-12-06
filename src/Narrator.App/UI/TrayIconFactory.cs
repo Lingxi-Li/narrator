@@ -7,11 +7,14 @@ public static class TrayIconFactory
 {
     internal static readonly Color DefaultBackgroundColor = Color.FromArgb(0, 120, 212);
     internal static readonly Color SpeakingBackgroundColor = Color.FromArgb(22, 163, 74);
+    internal static readonly Color CheckingBackgroundColor = Color.FromArgb(217, 119, 6);
     internal static readonly Color ErrorBackgroundColor = Color.FromArgb(220, 38, 38);
 
     public static Icon CreateDefaultIcon() => CreateIcon(DefaultBackgroundColor);
 
     public static Icon CreateSpeakingIcon() => CreateIcon(SpeakingBackgroundColor);
+
+    public static Icon CreateCheckingIcon() => CreateIcon(CheckingBackgroundColor);
 
     public static Icon CreateErrorIcon() => CreateIcon(ErrorBackgroundColor);
 

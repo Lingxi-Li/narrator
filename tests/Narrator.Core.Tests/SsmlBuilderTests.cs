@@ -16,9 +16,9 @@ public sealed class SsmlBuilderTests
         string json = $$"""
             {
               "azureSpeech": {
-                "key": "test-key",
                 "region": "southeastasia",
-                "voiceName": "{{voiceName}}"
+                "voiceName": "{{voiceName}}",
+                "resources": [{ "name": "Primary", "key": "test-key" }]
               },
               "ssml": {
                 "rate": "{{rate}}",

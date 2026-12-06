@@ -116,7 +116,10 @@ public sealed class TextProcessingPipelineTests
     {
         const string json = """
             {
-              "azureSpeech": { "key": "test-key", "region": "eastus" },
+              "azureSpeech": {
+                "region": "eastus",
+                "resources": [{ "name": "Primary", "key": "test-key" }]
+              },
               "textProcessing": {
                 "groups": [
                   {

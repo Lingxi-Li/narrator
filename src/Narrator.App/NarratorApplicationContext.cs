@@ -19,6 +19,9 @@ public sealed class NarratorApplicationContext : ApplicationContext
     private readonly string _configPath;
     private readonly IAppLogger _logger;
     private readonly Func<AzureSpeechConfig, IAppLogger, ISpeechEngine> _engineFactory;
+    private readonly IResourceHealthChecker _resourceHealthChecker;
+    private readonly bool _ownsResourceHealthChecker;
+    private readonly Action<string, string> _showErrorDialog;
     private readonly TimeSpan _reloadStopTimeout;
     private readonly TimeSpan _exitTotalTimeout;
     private readonly SynchronizationContext _uiContext;
@@ -30,12 +33,18 @@ public sealed class NarratorApplicationContext : ApplicationContext
     private readonly ToolStripMenuItem _exitMenuItem;
     private readonly Icon _trayIcon;
     private readonly Icon _speakingTrayIcon;
+    private readonly Icon _checkingTrayIcon;
     private readonly Icon _errorTrayIcon;
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private readonly CancellationTokenSource _shutdownCts = new();
 
     private AppConfig? _activeConfig;
     private ISpeechEngine? _activeEngine;
+    private bool _isCheckingResources;
+    private string? _checkingResourceName;
+    private ResourceHealthCheckResult? _healthCheckFailure;
+    private bool _pendingFatalExit;
+    private Task _startupTask = Task.CompletedTask;
     private volatile bool _isExiting;
     private bool _disposed;
 
@@ -49,7 +58,11 @@ public sealed class NarratorApplicationContext : ApplicationContext
             DefaultReloadStopTimeout,
             DefaultExitTotalTimeout,
             showTrayIcon: true,
-            audioPlayer: new WinMmAudioPlayer(logger))
+            beforePrepareHook: null,
+            audioPlayer: new WinMmAudioPlayer(logger),
+            resourceHealthChecker: new AzureResourceHealthChecker(logger),
+            ownsResourceHealthChecker: true,
+            showErrorDialog: ShowDefaultErrorDialog)
     {
     }
 
@@ -63,12 +76,48 @@ public sealed class NarratorApplicationContext : ApplicationContext
         TimeSpan exitTotalTimeout,
         bool showTrayIcon = false,
         Action? beforePrepareHook = null,
-        IAudioPlayer? audioPlayer = null)
+        IAudioPlayer? audioPlayer = null,
+        IResourceHealthChecker? resourceHealthChecker = null,
+        Action<string, string>? showErrorDialog = null)
+        : this(
+            configPath,
+            logger,
+            clipboardReader,
+            hotkeyWindow,
+            engineFactory,
+            reloadStopTimeout,
+            exitTotalTimeout,
+            showTrayIcon,
+            beforePrepareHook,
+            audioPlayer,
+            resourceHealthChecker ?? AlwaysHealthyResourceHealthChecker.Instance,
+            ownsResourceHealthChecker: false,
+            showErrorDialog ?? ShowDefaultErrorDialog)
+    {
+    }
+
+    private NarratorApplicationContext(
+        string configPath,
+        IAppLogger logger,
+        IClipboardReader clipboardReader,
+        IGlobalHotkey hotkeyWindow,
+        Func<AzureSpeechConfig, IAppLogger, ISpeechEngine> engineFactory,
+        TimeSpan reloadStopTimeout,
+        TimeSpan exitTotalTimeout,
+        bool showTrayIcon,
+        Action? beforePrepareHook,
+        IAudioPlayer? audioPlayer,
+        IResourceHealthChecker resourceHealthChecker,
+        bool ownsResourceHealthChecker,
+        Action<string, string> showErrorDialog)
     {
         _configPath = configPath ?? throw new ArgumentNullException(nameof(configPath));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _hotkeyWindow = hotkeyWindow ?? throw new ArgumentNullException(nameof(hotkeyWindow));
         _engineFactory = engineFactory ?? throw new ArgumentNullException(nameof(engineFactory));
+        _resourceHealthChecker = resourceHealthChecker ?? throw new ArgumentNullException(nameof(resourceHealthChecker));
+        _ownsResourceHealthChecker = ownsResourceHealthChecker;
+        _showErrorDialog = showErrorDialog ?? throw new ArgumentNullException(nameof(showErrorDialog));
         _reloadStopTimeout = reloadStopTimeout;
         _exitTotalTimeout = exitTotalTimeout;
         _uiContext = SynchronizationContext.Current
@@ -78,6 +127,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
         {
             _trayIcon = TrayIconFactory.CreateDefaultIcon();
             _speakingTrayIcon = TrayIconFactory.CreateSpeakingIcon();
+            _checkingTrayIcon = TrayIconFactory.CreateCheckingIcon();
             _errorTrayIcon = TrayIconFactory.CreateErrorIcon();
             _reloadMenuItem = new ToolStripMenuItem("Reload configuration", null, OnReloadClicked);
             _exitMenuItem = new ToolStripMenuItem("Exit", null, OnExitClicked);
@@ -111,11 +161,14 @@ public sealed class NarratorApplicationContext : ApplicationContext
 
     internal string CurrentTooltip => _notifyIcon.Text;
     internal bool IsSpeakingIconActive => ReferenceEquals(_notifyIcon.Icon, _speakingTrayIcon);
+    internal bool IsCheckingIconActive => ReferenceEquals(_notifyIcon.Icon, _checkingTrayIcon);
     internal bool IsErrorIconActive => ReferenceEquals(_notifyIcon.Icon, _errorTrayIcon);
+    internal bool IsReloadMenuEnabled => _reloadMenuItem.Enabled;
     internal AppConfig? ActiveConfig => _activeConfig;
     internal ISpeechEngine? ActiveEngine => _activeEngine;
     internal PlaybackState PlaybackState => _coordinator.State;
     internal SpeechAlertKind ActiveAlert => _coordinator.ActiveAlert;
+    internal Task StartupTask => _startupTask;
 
     private void LoadInitialConfiguration()
     {
@@ -126,10 +179,10 @@ public sealed class NarratorApplicationContext : ApplicationContext
             return;
         }
 
-        ISpeechEngine engine;
+        ISpeechEngine candidateEngine;
         try
         {
-            engine = _engineFactory(result.Config.AzureSpeech, _logger);
+            candidateEngine = _engineFactory(result.Config.AzureSpeech, _logger);
         }
         catch (Exception ex)
         {
@@ -137,20 +190,107 @@ public sealed class NarratorApplicationContext : ApplicationContext
             return;
         }
 
-        _activeConfig = result.Config;
-        _activeEngine = engine;
-        _coordinator.Configure(_activeConfig, _activeEngine);
-        _activeEngine.Preconnect();
+        _lifecycleGate.Wait();
+        _coordinator.PauseAdmission();
+        _isCheckingResources = true;
+        _checkingResourceName = result.Config.AzureSpeech.Resources[0].Name;
+        SetReloadMenuEnabledOnUiThread(false);
+        UpdateTrayStatusOnUiThread();
 
-        if (!_hotkeyWindow.Register(_activeConfig.Hotkey, out int win32Error))
+        _startupTask = CompleteStartupHealthCheckAsync(result.Config, candidateEngine);
+    }
+
+    private async Task CompleteStartupHealthCheckAsync(AppConfig config, ISpeechEngine candidateEngine)
+    {
+        CancellationToken shutdownToken = _shutdownCts.Token;
+        ISpeechEngine? pendingEngine = candidateEngine;
+        ResourceHealthCheckResult? fatalFailure = null;
+
+        try
         {
-            _logger.Error(
-                $"Failed to register global hotkey '{_activeConfig.Hotkey.DisplayText}' (Win32 error {win32Error}).");
+            ResourceHealthCheckResult healthResult = await ExecuteHealthCheckAsync(config, shutdownToken);
+            if (_isExiting || _disposed)
+            {
+                return;
+            }
+
+            if (!healthResult.IsHealthy)
+            {
+                _isCheckingResources = false;
+                _checkingResourceName = null;
+                _healthCheckFailure = healthResult;
+                _pendingFatalExit = true;
+                fatalFailure = healthResult;
+                UpdateTrayStatusOnUiThread();
+            }
+            else
+            {
+                _isCheckingResources = false;
+                _checkingResourceName = null;
+                _healthCheckFailure = null;
+
+                _activeConfig = config;
+                _activeEngine = pendingEngine;
+                pendingEngine = null; // Ownership transferred.
+
+                _coordinator.Configure(_activeConfig, _activeEngine);
+                _activeEngine.Preconnect();
+
+                if (!_hotkeyWindow.Register(_activeConfig.Hotkey, out int win32Error))
+                {
+                    _logger.Error(
+                        $"Failed to register global hotkey '{_activeConfig.Hotkey.DisplayText}' (Win32 error {win32Error}).");
+                }
+                else
+                {
+                    AzureSpeechResourceConfig primary = _activeConfig.AzureSpeech.Resources[0];
+                    _logger.Info(
+                        $"Narrator started. Voice='{_activeConfig.AzureSpeech.VoiceName}', PrimaryResource='{primary.Name}' ({primary.Region}), ResourceCount={_activeConfig.AzureSpeech.Resources.Count}, Hotkey='{_activeConfig.Hotkey.DisplayText}'.");
+                }
+            }
         }
-        else
+        catch (OperationCanceledException) when (_isExiting || _disposed || shutdownToken.IsCancellationRequested)
         {
-            _logger.Info(
-                $"Narrator started. Voice='{_activeConfig.AzureSpeech.VoiceName}', Region='{_activeConfig.AzureSpeech.Region}', Hotkey='{_activeConfig.Hotkey.DisplayText}'.");
+            _logger.Info("Startup resource health check cancelled due to shutdown.");
+        }
+        finally
+        {
+            _isCheckingResources = false;
+            _checkingResourceName = null;
+
+            if (pendingEngine is not null)
+            {
+                try
+                {
+                    pendingEngine.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error("Failed to dispose unused Azure Speech engine after startup check.", ex);
+                }
+            }
+
+            if (!_pendingFatalExit && !_isExiting && !_disposed)
+            {
+                _coordinator.ResumeAdmission();
+                SetReloadMenuEnabledOnUiThread(true);
+                UpdateTrayStatusOnUiThread();
+            }
+
+            try
+            {
+                _lifecycleGate.Release();
+            }
+            catch (ObjectDisposedException) when (_disposed)
+            {
+            }
+        }
+
+        if (fatalFailure.HasValue && !_isExiting && !_disposed)
+        {
+            // Yield to the UI message loop so Application.Run has subscribed to ThreadExit before exiting.
+            await YieldToUiContextAsync();
+            await HandleFatalHealthCheckFailureAsync(fatalFailure.Value);
         }
     }
 
@@ -158,7 +298,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
     {
         try
         {
-            if (_disposed || _isExiting)
+            if (_disposed || _isExiting || _isCheckingResources || _pendingFatalExit)
             {
                 return;
             }
@@ -196,7 +336,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
 
     internal async Task ReloadConfigurationAsync()
     {
-        if (_disposed || _isExiting)
+        if (_disposed || _isExiting || _pendingFatalExit)
         {
             return;
         }
@@ -209,6 +349,8 @@ public sealed class NarratorApplicationContext : ApplicationContext
 
         bool admissionPaused = false;
         ISpeechEngine? replacementEngine = null;
+        ResourceHealthCheckResult? fatalFailure = null;
+        CancellationToken shutdownToken = _shutdownCts.Token;
 
         try
         {
@@ -236,7 +378,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
             _coordinator.PauseAdmission();
             admissionPaused = true;
 
-            bool drained = await _coordinator.StopAndWaitAsync(_reloadStopTimeout, _shutdownCts.Token);
+            bool drained = await _coordinator.StopAndWaitAsync(_reloadStopTimeout, shutdownToken);
             if (!drained)
             {
                 _logger.Warn(
@@ -251,43 +393,16 @@ public sealed class NarratorApplicationContext : ApplicationContext
                 return;
             }
 
-            // Update hotkey registration if missing or changed; restore previous binding on failure.
-            HotkeyChord? previousChord = _hotkeyWindow.CurrentChord;
-            bool wasRegistered = _hotkeyWindow.IsRegistered;
-            bool needHotkeyUpdate = !wasRegistered
-                || !previousChord.HasValue
-                || previousChord.Value.Modifiers != newConfig.Hotkey.Modifiers
-                || previousChord.Value.VirtualKey != newConfig.Hotkey.VirtualKey;
+            _isCheckingResources = true;
+            _checkingResourceName = newConfig.AzureSpeech.Resources[0].Name;
+            UpdateTrayStatusOnUiThread();
 
-            if (needHotkeyUpdate)
-            {
-                if (!_hotkeyWindow.Register(newConfig.Hotkey, out int win32Error))
-                {
-                    _logger.Error(
-                        $"Failed to register reloaded hotkey '{newConfig.Hotkey.DisplayText}' (Win32 error {win32Error}).");
-
-                    if (wasRegistered && previousChord.HasValue)
-                    {
-                        if (_hotkeyWindow.Register(previousChord.Value, out int restoreError))
-                        {
-                            _logger.Warn($"Restored previous hotkey '{previousChord.Value.DisplayText}'.");
-                        }
-                        else
-                        {
-                            _logger.Error(
-                                $"Failed to restore previous hotkey '{previousChord.Value.DisplayText}' (Win32 error {restoreError}).");
-                        }
-                    }
-                }
-            }
-
+            // Playback is drained and admission is paused; dispose the obsolete engine now so its
+            // post-stop or idle-disconnect reconnects cannot run during the reload health check.
             ISpeechEngine? previousEngine = _activeEngine;
-            _activeConfig = newConfig;
-            _activeEngine = replacementEngine;
-            replacementEngine = null; // Ownership transferred.
-
-            _coordinator.Configure(_activeConfig, _activeEngine);
-            _activeEngine.Preconnect();
+            _activeConfig = null;
+            _activeEngine = null;
+            _coordinator.Configure(null, null);
 
             if (previousEngine is not null)
             {
@@ -297,15 +412,83 @@ public sealed class NarratorApplicationContext : ApplicationContext
                 }
                 catch (Exception ex)
                 {
-                    _logger.Error("Failed to dispose previous Azure Speech engine after reload.", ex);
+                    _logger.Error("Failed to dispose previous Azure Speech engine before reload health check.", ex);
                 }
             }
 
-            _logger.Info(
-                $"Configuration reloaded. Voice='{_activeConfig.AzureSpeech.VoiceName}', Region='{_activeConfig.AzureSpeech.Region}', Hotkey='{_activeConfig.Hotkey.DisplayText}'.");
+            ResourceHealthCheckResult healthResult = await ExecuteHealthCheckAsync(newConfig, shutdownToken);
+            if (_isExiting || _disposed)
+            {
+                return;
+            }
+
+            if (!healthResult.IsHealthy)
+            {
+                _isCheckingResources = false;
+                _checkingResourceName = null;
+                _healthCheckFailure = healthResult;
+                _pendingFatalExit = true;
+                fatalFailure = healthResult;
+                _hotkeyWindow.Unregister();
+                UpdateTrayStatusOnUiThread();
+            }
+            else
+            {
+                _isCheckingResources = false;
+                _checkingResourceName = null;
+                _healthCheckFailure = null;
+
+                // Update hotkey registration if missing or changed; restore previous binding on failure.
+                HotkeyChord? previousChord = _hotkeyWindow.CurrentChord;
+                bool wasRegistered = _hotkeyWindow.IsRegistered;
+                bool needHotkeyUpdate = !wasRegistered
+                    || !previousChord.HasValue
+                    || previousChord.Value.Modifiers != newConfig.Hotkey.Modifiers
+                    || previousChord.Value.VirtualKey != newConfig.Hotkey.VirtualKey;
+
+                if (needHotkeyUpdate)
+                {
+                    if (!_hotkeyWindow.Register(newConfig.Hotkey, out int win32Error))
+                    {
+                        _logger.Error(
+                            $"Failed to register reloaded hotkey '{newConfig.Hotkey.DisplayText}' (Win32 error {win32Error}).");
+
+                        if (wasRegistered && previousChord.HasValue)
+                        {
+                            if (_hotkeyWindow.Register(previousChord.Value, out int restoreError))
+                            {
+                                _logger.Warn($"Restored previous hotkey '{previousChord.Value.DisplayText}'.");
+                            }
+                            else
+                            {
+                                _logger.Error(
+                                    $"Failed to restore previous hotkey '{previousChord.Value.DisplayText}' (Win32 error {restoreError}).");
+                            }
+                        }
+                    }
+                }
+
+                _activeConfig = newConfig;
+                _activeEngine = replacementEngine;
+                replacementEngine = null; // Ownership transferred.
+
+                _coordinator.Configure(_activeConfig, _activeEngine);
+                _activeEngine.Preconnect();
+
+                AzureSpeechResourceConfig primary = _activeConfig.AzureSpeech.Resources[0];
+                _logger.Info(
+                    $"Configuration reloaded. Voice='{_activeConfig.AzureSpeech.VoiceName}', PrimaryResource='{primary.Name}' ({primary.Region}), ResourceCount={_activeConfig.AzureSpeech.Resources.Count}, Hotkey='{_activeConfig.Hotkey.DisplayText}'.");
+            }
+        }
+        catch (OperationCanceledException) when (_isExiting || _disposed || shutdownToken.IsCancellationRequested)
+        {
+            _logger.Info("Configuration reload resource health check cancelled due to shutdown.");
         }
         finally
         {
+            _isCheckingResources = false;
+            _checkingResourceName = null;
+
             if (replacementEngine is not null)
             {
                 try
@@ -318,18 +501,29 @@ public sealed class NarratorApplicationContext : ApplicationContext
                 }
             }
 
-            if (admissionPaused && !_isExiting)
+            if (admissionPaused && !_isExiting && !_pendingFatalExit)
             {
                 _coordinator.ResumeAdmission();
             }
 
-            if (!_isExiting && !_disposed)
+            if (!_isExiting && !_disposed && !_pendingFatalExit)
             {
                 SetReloadMenuEnabledOnUiThread(true);
                 UpdateTrayStatusOnUiThread();
             }
 
-            _lifecycleGate.Release();
+            try
+            {
+                _lifecycleGate.Release();
+            }
+            catch (ObjectDisposedException) when (_disposed)
+            {
+            }
+        }
+
+        if (fatalFailure.HasValue && !_isExiting && !_disposed)
+        {
+            await HandleFatalHealthCheckFailureAsync(fatalFailure.Value);
         }
     }
 
@@ -431,7 +625,13 @@ public sealed class NarratorApplicationContext : ApplicationContext
             _contextMenu.Dispose();
             _trayIcon.Dispose();
             _speakingTrayIcon.Dispose();
+            _checkingTrayIcon.Dispose();
             _errorTrayIcon.Dispose();
+
+            if (_ownsResourceHealthChecker && _resourceHealthChecker is IDisposable disposableChecker)
+            {
+                disposableChecker.Dispose();
+            }
         }
 
         ExitThread();
@@ -466,7 +666,14 @@ public sealed class NarratorApplicationContext : ApplicationContext
             _exitMenuItem?.Dispose();
             _trayIcon?.Dispose();
             _speakingTrayIcon?.Dispose();
+            _checkingTrayIcon?.Dispose();
             _errorTrayIcon?.Dispose();
+
+            if (_ownsResourceHealthChecker && _resourceHealthChecker is IDisposable disposableChecker)
+            {
+                disposableChecker.Dispose();
+            }
+
             _disposed = true;
         }
 
@@ -477,6 +684,90 @@ public sealed class NarratorApplicationContext : ApplicationContext
         }
 
         base.Dispose(disposing);
+    }
+
+    private async Task<ResourceHealthCheckResult> ExecuteHealthCheckAsync(
+        AppConfig config,
+        CancellationToken shutdownToken)
+    {
+        try
+        {
+            return await _resourceHealthChecker.CheckAllAsync(
+                config.AzureSpeech,
+                config.Ssml.Lang,
+                UpdateCheckingResource,
+                shutdownToken);
+        }
+        catch (OperationCanceledException) when (_isExiting || _disposed || shutdownToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Unexpected error during Azure Speech resource health check.", ex);
+            AzureSpeechResourceConfig fallbackResource = config.AzureSpeech.Resources[0];
+            string failedName = _checkingResourceName ?? fallbackResource.Name;
+            AzureSpeechResourceConfig matched = config.AzureSpeech.Resources.FirstOrDefault(
+                r => string.Equals(r.Name, failedName, StringComparison.Ordinal))
+                ?? fallbackResource;
+            return new ResourceHealthCheckResult(
+                IsHealthy: false,
+                FailedResourceName: matched.Name,
+                FailedResourceRegion: matched.Region,
+                FailureReason: $"Unexpected error during resource health check: {ex.Message}",
+                ShortStatus: "Unavailable");
+        }
+    }
+
+    private void UpdateCheckingResource(AzureSpeechResourceConfig resource)
+    {
+        PostToUiThread(() =>
+        {
+            if (_isCheckingResources && !_isExiting && !_pendingFatalExit)
+            {
+                _checkingResourceName = resource.Name;
+                UpdateTrayStatusOnUiThread();
+            }
+        });
+    }
+
+    private Task YieldToUiContextAsync()
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _uiContext.Post(_ => tcs.TrySetResult(), null);
+        return tcs.Task;
+    }
+
+    private async Task HandleFatalHealthCheckFailureAsync(ResourceHealthCheckResult failure)
+    {
+        if (_isExiting || _disposed)
+        {
+            return;
+        }
+
+        string resourceName = failure.FailedResourceName ?? "Unknown";
+        string region = failure.FailedResourceRegion ?? "unknown";
+        string reason = failure.FailureReason ?? "Resource is unavailable.";
+        string message =
+            $"Azure Speech resource \"{resourceName}\" (region: {region}) is unavailable.\n\n"
+            + $"Reason: {reason}\n\n"
+            + "Narrator will exit after you click OK.";
+
+        try
+        {
+            _showErrorDialog("Narrator - Resource Check Failed", message);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Failed to display resource health check error dialog.", ex);
+        }
+
+        await ExitApplicationAsync();
+    }
+
+    private static void ShowDefaultErrorDialog(string title, string message)
+    {
+        MessageBox.Show(message, title, MessageBoxButtons.OK, MessageBoxIcon.Error);
     }
 
     private void PostToUiThread(Action action)
@@ -528,7 +819,25 @@ public sealed class NarratorApplicationContext : ApplicationContext
         Icon targetIcon;
         string statusText;
 
-        if (_activeConfig is null)
+        if (_isCheckingResources)
+        {
+            targetIcon = _checkingTrayIcon;
+            statusText = string.IsNullOrWhiteSpace(_checkingResourceName)
+                ? "Narrator - Checking resources"
+                : $"Narrator - Checking ({_checkingResourceName})";
+        }
+        else if (_healthCheckFailure is { } failure)
+        {
+            targetIcon = _errorTrayIcon;
+            string name = string.IsNullOrWhiteSpace(failure.FailedResourceName)
+                ? "Resource"
+                : failure.FailedResourceName;
+            string shortStatus = string.IsNullOrWhiteSpace(failure.ShortStatus)
+                ? "Unavailable"
+                : failure.ShortStatus;
+            statusText = $"Narrator - {name}: {shortStatus}";
+        }
+        else if (_activeConfig is null)
         {
             targetIcon = _errorTrayIcon;
             statusText = "Narrator - Config error";
@@ -558,7 +867,10 @@ public sealed class NarratorApplicationContext : ApplicationContext
         else
         {
             targetIcon = _trayIcon;
-            statusText = "Narrator";
+            string? fallbackResource = _activeEngine?.ActiveFallbackResourceName;
+            statusText = string.IsNullOrWhiteSpace(fallbackResource)
+                ? "Narrator"
+                : $"Narrator ({fallbackResource})";
         }
 
         if (!ReferenceEquals(_notifyIcon.Icon, targetIcon))
@@ -579,5 +891,19 @@ public sealed class NarratorApplicationContext : ApplicationContext
         return text.Length <= MaxNotifyIconTextLength
             ? text
             : text[..MaxNotifyIconTextLength];
+    }
+
+    private sealed class AlwaysHealthyResourceHealthChecker : IResourceHealthChecker
+    {
+        public static AlwaysHealthyResourceHealthChecker Instance { get; } = new();
+
+        public Task<ResourceHealthCheckResult> CheckAllAsync(
+            AzureSpeechConfig config,
+            string ssmlLang,
+            Action<AzureSpeechResourceConfig>? onCheckingResource,
+            CancellationToken cancellationToken)
+        {
+            return Task.FromResult(new ResourceHealthCheckResult(IsHealthy: true));
+        }
     }
 }

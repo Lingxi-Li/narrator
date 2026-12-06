@@ -13,8 +13,13 @@ public sealed class ConfigLoaderTests
             {
               // Comments and trailing commas are supported
               "azureSpeech": {
-                "key": "test-secret-key",
                 "region": "southeastasia",
+                "resources": [
+                  {
+                    "name": "Primary",
+                    "key": "test-secret-key",
+                  },
+                ],
               },
             }
             """;
@@ -23,8 +28,10 @@ public sealed class ConfigLoaderTests
 
         Assert.True(result.IsSuccess, string.Join("; ", result.Errors));
         AppConfig config = result.Config!;
-        Assert.Equal("test-secret-key", config.AzureSpeech.Key);
-        Assert.Equal("southeastasia", config.AzureSpeech.Region);
+        AzureSpeechResourceConfig resource = Assert.Single(config.AzureSpeech.Resources);
+        Assert.Equal("Primary", resource.Name);
+        Assert.Equal("test-secret-key", resource.Key);
+        Assert.Equal("southeastasia", resource.Region);
         Assert.Equal(AppConfig.DefaultVoiceName, config.AzureSpeech.VoiceName);
         Assert.Equal("zh-CN", config.Ssml.Lang);
         Assert.Equal("1.0", config.Ssml.Rate);
@@ -51,6 +58,9 @@ public sealed class ConfigLoaderTests
 
         Assert.True(result.IsSuccess, string.Join("; ", result.Errors));
         Assert.Equal("zh-CN-Xiaoxiao2:DragonHDFlashLatestNeural", result.Config!.AzureSpeech.VoiceName);
+        Assert.Equal(2, result.Config.AzureSpeech.Resources.Count);
+        Assert.Equal("southeastasia", result.Config.AzureSpeech.Resources[0].Region);
+        Assert.Equal("eastasia", result.Config.AzureSpeech.Resources[1].Region);
         Assert.Equal(80, result.Config.Ssml.CjkLatinBreakMs);
         Assert.NotEmpty(result.Config.TextRules);
     }
@@ -61,9 +71,10 @@ public sealed class ConfigLoaderTests
         const string json = """
             {
               "azureSpeech": {
-                "key": "test-key",
-                "region": "eastus",
-                "voiceName": "en-US-Ava:DragonHDLatestNeural"
+                "voiceName": "en-US-Ava:DragonHDLatestNeural",
+                "resources": [
+                  { "name": "US Primary", "key": "test-key", "region": "eastus" }
+                ]
               }
             }
             """;
@@ -73,6 +84,7 @@ public sealed class ConfigLoaderTests
         Assert.True(result.IsSuccess, string.Join("; ", result.Errors));
         Assert.Equal("en-US-Ava:DragonHDLatestNeural", result.Config!.AzureSpeech.VoiceName);
         Assert.Equal("en-US", result.Config.Ssml.Lang);
+        Assert.Equal("eastus", result.Config.AzureSpeech.Resources[0].Region);
     }
 
     [Theory]
@@ -97,7 +109,10 @@ public sealed class ConfigLoaderTests
     {
         string json = $$"""
             {
-              "azureSpeech": { "key": "test-key", "region": "eastus" },
+              "azureSpeech": {
+                "region": "eastus",
+                "resources": [{ "name": "Primary", "key": "test-key" }]
+              },
               "ssml": { "rate": "{{rate}}" }
             }
             """;
@@ -120,7 +135,10 @@ public sealed class ConfigLoaderTests
     {
         string json = $$"""
             {
-              "azureSpeech": { "key": "test-key", "region": "eastus" },
+              "azureSpeech": {
+                "region": "eastus",
+                "resources": [{ "name": "Primary", "key": "test-key" }]
+              },
               "ssml": { "rate": "{{invalidRate}}" }
             }
             """;
@@ -138,9 +156,11 @@ public sealed class ConfigLoaderTests
         string json = $$"""
             {
               "azureSpeech": {
-                "key": "YOUR_AZURE_SPEECH_KEY",
                 "region": "invalid region!",
-                "voiceName": "{{tooLongVoice}}"
+                "voiceName": "{{tooLongVoice}}",
+                "resources": [
+                  { "name": "Primary", "key": "YOUR_AZURE_SPEECH_KEY" }
+                ]
               },
               "hotkey": "A",
               "ssml": {
@@ -165,7 +185,7 @@ public sealed class ConfigLoaderTests
         ConfigLoadResult result = ConfigLoader.LoadFromJson(json);
 
         Assert.False(result.IsSuccess);
-        Assert.Contains(result.Errors, e => e.Contains("azureSpeech.key", StringComparison.Ordinal));
+        Assert.Contains(result.Errors, e => e.Contains("azureSpeech.resources[0]", StringComparison.Ordinal) && e.Contains("key", StringComparison.Ordinal));
         Assert.Contains(result.Errors, e => e.Contains("azureSpeech.region", StringComparison.Ordinal));
         Assert.Contains(result.Errors, e => e.Contains("azureSpeech.voiceName", StringComparison.Ordinal));
         Assert.Contains(result.Errors, e => e.Contains("modifier", StringComparison.OrdinalIgnoreCase));
@@ -181,9 +201,9 @@ public sealed class ConfigLoaderTests
         const string json = """
             {
               "azureSpeech": {
-                "key": "test-key",
                 "region": "eastus",
-                "voiceName": "en-US-Jenny\u0001Neural"
+                "voiceName": "en-US-Jenny\u0001Neural",
+                "resources": [{ "name": "Primary", "key": "test-key" }]
               }
             }
             """;
@@ -195,11 +215,60 @@ public sealed class ConfigLoaderTests
     }
 
     [Fact]
+    public void LoadFromJson_ResourcesValidationAndLegacyFlatKeyRejection_BehaveCorrectly()
+    {
+        const string invalidResourcesJson = """
+            {
+              "azureSpeech": {
+                "resources": [
+                  null,
+                  { "name": "   ", "key": "k1", "region": "eastus" },
+                  { "name": "MissingRegion", "key": "k2" },
+                  { "name": "BadRegion", "key": "k3", "region": "bad region" }
+                ]
+              }
+            }
+            """;
+
+        ConfigLoadResult invalidRes = ConfigLoader.LoadFromJson(invalidResourcesJson);
+        Assert.False(invalidRes.IsSuccess);
+        Assert.Contains(invalidRes.Errors, e => e.Contains("azureSpeech.resources[0]", StringComparison.Ordinal));
+        Assert.Contains(invalidRes.Errors, e => e.Contains("azureSpeech.resources[1]", StringComparison.Ordinal));
+        Assert.Contains(invalidRes.Errors, e => e.Contains("MissingRegion", StringComparison.Ordinal));
+        Assert.Contains(invalidRes.Errors, e => e.Contains("BadRegion", StringComparison.Ordinal));
+
+        const string emptyResourcesJson = """
+            {
+              "azureSpeech": {
+                "region": "southeastasia",
+                "resources": []
+              }
+            }
+            """;
+        Assert.False(ConfigLoader.LoadFromJson(emptyResourcesJson).IsSuccess);
+
+        const string legacyFlatKeyJson = """
+            {
+              "azureSpeech": {
+                "key": "old-key",
+                "region": "southeastasia"
+              }
+            }
+            """;
+        ConfigLoadResult legacyRes = ConfigLoader.LoadFromJson(legacyFlatKeyJson);
+        Assert.False(legacyRes.IsSuccess);
+        Assert.Contains(legacyRes.Errors, e => e.Contains("key", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
     public void LoadFromJson_RuleGroups_FlattensEnabledGroupsAndRulesInOrder()
     {
         const string json = """
             {
-              "azureSpeech": { "key": "test-key", "region": "eastus" },
+              "azureSpeech": {
+                "region": "eastus",
+                "resources": [{ "name": "Primary", "key": "test-key" }]
+              },
               "textProcessing": {
                 "groups": [
                   {
@@ -244,7 +313,10 @@ public sealed class ConfigLoaderTests
     {
         const string invalidGroupsJson = """
             {
-              "azureSpeech": { "key": "test-key", "region": "eastus" },
+              "azureSpeech": {
+                "region": "eastus",
+                "resources": [{ "name": "Primary", "key": "test-key" }]
+              },
               "textProcessing": {
                 "groups": [
                   null,
@@ -267,7 +339,10 @@ public sealed class ConfigLoaderTests
 
         const string emptyRulesArrayJson = """
             {
-              "azureSpeech": { "key": "test-key", "region": "eastus" },
+              "azureSpeech": {
+                "region": "eastus",
+                "resources": [{ "name": "Primary", "key": "test-key" }]
+              },
               "textProcessing": {
                 "groups": [
                   { "name": "EmptyGroup", "description": "Valid empty rules array", "rules": [] }
@@ -282,7 +357,10 @@ public sealed class ConfigLoaderTests
 
         const string legacyFlatRulesJson = """
             {
-              "azureSpeech": { "key": "test-key", "region": "eastus" },
+              "azureSpeech": {
+                "region": "eastus",
+                "resources": [{ "name": "Primary", "key": "test-key" }]
+              },
               "textProcessing": {
                 "rules": [
                   { "name": "Legacy", "pattern": "a", "replacement": "b" }
