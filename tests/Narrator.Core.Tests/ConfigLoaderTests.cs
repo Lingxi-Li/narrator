@@ -149,8 +149,14 @@ public sealed class ConfigLoaderTests
                 "maxChunkLength": 50
               },
               "textProcessing": {
-                "rules": [
-                  { "name": "BadRegex", "pattern": "[unclosed", "isRegex": true }
+                "groups": [
+                  {
+                    "name": "Broken",
+                    "description": "Group containing an invalid regex rule.",
+                    "rules": [
+                      { "name": "BadRegex", "pattern": "[unclosed", "isRegex": true }
+                    ]
+                  }
                 ]
               }
             }
@@ -186,5 +192,107 @@ public sealed class ConfigLoaderTests
 
         Assert.False(result.IsSuccess);
         Assert.Contains(result.Errors, e => e.Contains("azureSpeech.voiceName", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void LoadFromJson_RuleGroups_FlattensEnabledGroupsAndRulesInOrder()
+    {
+        const string json = """
+            {
+              "azureSpeech": { "key": "test-key", "region": "eastus" },
+              "textProcessing": {
+                "groups": [
+                  {
+                    "name": "Disabled group",
+                    "description": "Entire group disabled even though child rule is enabled.",
+                    "enabled": false,
+                    "rules": [
+                      { "name": "ShouldNotCompile", "pattern": "[unclosed", "isRegex": true, "enabled": true }
+                    ]
+                  },
+                  {
+                    "name": "First active",
+                    "description": "First active group.",
+                    "rules": [
+                      { "name": "Skipped rule", "pattern": "x", "replacement": "y", "enabled": false },
+                      { "name": "Rule A", "pattern": "a", "replacement": "b" }
+                    ]
+                  },
+                  {
+                    "name": "Second active",
+                    "rules": [
+                      { "name": "Rule B", "pattern": "b", "replacement": "c" }
+                    ]
+                  }
+                ]
+              }
+            }
+            """;
+
+        ConfigLoadResult result = ConfigLoader.LoadFromJson(json);
+
+        Assert.True(result.IsSuccess, string.Join("; ", result.Errors));
+        Assert.Equal(2, result.Config!.TextRules.Count);
+        Assert.Equal("First active", result.Config.TextRules[0].GroupName);
+        Assert.Equal("Rule A", result.Config.TextRules[0].Name);
+        Assert.Equal("Second active", result.Config.TextRules[1].GroupName);
+        Assert.Equal("Rule B", result.Config.TextRules[1].Name);
+    }
+
+    [Fact]
+    public void LoadFromJson_MissingGroupNameNullGroupOrLegacyFlatRules_FailsValidation()
+    {
+        const string invalidGroupsJson = """
+            {
+              "azureSpeech": { "key": "test-key", "region": "eastus" },
+              "textProcessing": {
+                "groups": [
+                  null,
+                  { "name": "   ", "description": "Missing name", "rules": [] },
+                  { "name": "HasNullRule", "rules": [ null ] },
+                  { "name": "MissingRules" },
+                  { "name": "NullRules", "rules": null }
+                ]
+              }
+            }
+            """;
+
+        ConfigLoadResult groupResult = ConfigLoader.LoadFromJson(invalidGroupsJson);
+        Assert.False(groupResult.IsSuccess);
+        Assert.Contains(groupResult.Errors, e => e.Contains("textProcessing.groups[0]", StringComparison.Ordinal));
+        Assert.Contains(groupResult.Errors, e => e.Contains("textProcessing.groups[1]", StringComparison.Ordinal));
+        Assert.Contains(groupResult.Errors, e => e.Contains("HasNullRule", StringComparison.Ordinal));
+        Assert.Contains(groupResult.Errors, e => e.Contains("MissingRules", StringComparison.Ordinal));
+        Assert.Contains(groupResult.Errors, e => e.Contains("NullRules", StringComparison.Ordinal));
+
+        const string emptyRulesArrayJson = """
+            {
+              "azureSpeech": { "key": "test-key", "region": "eastus" },
+              "textProcessing": {
+                "groups": [
+                  { "name": "EmptyGroup", "description": "Valid empty rules array", "rules": [] }
+                ]
+              }
+            }
+            """;
+
+        ConfigLoadResult emptyArrayResult = ConfigLoader.LoadFromJson(emptyRulesArrayJson);
+        Assert.True(emptyArrayResult.IsSuccess, string.Join("; ", emptyArrayResult.Errors));
+        Assert.Empty(emptyArrayResult.Config!.TextRules);
+
+        const string legacyFlatRulesJson = """
+            {
+              "azureSpeech": { "key": "test-key", "region": "eastus" },
+              "textProcessing": {
+                "rules": [
+                  { "name": "Legacy", "pattern": "a", "replacement": "b" }
+                ]
+              }
+            }
+            """;
+
+        ConfigLoadResult legacyResult = ConfigLoader.LoadFromJson(legacyFlatRulesJson);
+        Assert.False(legacyResult.IsSuccess);
+        Assert.Contains(legacyResult.Errors, e => e.Contains("rules", StringComparison.OrdinalIgnoreCase));
     }
 }

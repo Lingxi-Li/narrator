@@ -76,6 +76,10 @@ public sealed class TextProcessingPipelineTests
 
         string? processed = TextProcessingPipeline.Process("\uFEFF## Heading\n\u200B- **Item\u00AD**", rules);
         Assert.Equal("Heading\nItem", processed);
+
+        // Block-level Markdown structure runs before inline rules, so inline '#' markers inside code/links/images stay literal.
+        string? inlineHashes = TextProcessingPipeline.Process("`## code`\n[## label](https://example.com)\n![## alt](https://example.com/a.png)", rules);
+        Assert.Equal("## code\n## label\n## alt", inlineHashes);
     }
 
     [Fact]
@@ -114,10 +118,31 @@ public sealed class TextProcessingPipelineTests
             {
               "azureSpeech": { "key": "test-key", "region": "eastus" },
               "textProcessing": {
-                "rules": [
-                  { "name": "Disabled", "pattern": "foo", "replacement": "NO", "enabled": false },
-                  { "name": "First", "pattern": "foo", "replacement": "bar", "isRegex": false, "ignoreCase": true },
-                  { "name": "Second", "pattern": "bar", "replacement": "baz", "isRegex": false, "ignoreCase": false }
+                "groups": [
+                  {
+                    "name": "Disabled Group",
+                    "description": "Should be skipped completely.",
+                    "enabled": false,
+                    "rules": [
+                      { "name": "DisabledGroupRule", "pattern": "FOO", "replacement": "WRONG" }
+                    ]
+                  },
+                  {
+                    "name": "Group 1",
+                    "description": "Case-insensitive foo to bar, then bar to qux within the same group.",
+                    "rules": [
+                      { "name": "Disabled", "pattern": "foo", "replacement": "NO", "enabled": false },
+                      { "name": "First", "pattern": "foo", "replacement": "bar", "isRegex": false, "ignoreCase": true },
+                      { "name": "SecondInGroup1", "pattern": "bar", "replacement": "qux", "isRegex": false, "ignoreCase": false }
+                    ]
+                  },
+                  {
+                    "name": "Group 2",
+                    "description": "Cross-group handoff from qux to baz.",
+                    "rules": [
+                      { "name": "ThirdInGroup2", "pattern": "qux", "replacement": "baz", "isRegex": false, "ignoreCase": false }
+                    ]
+                  }
                 ]
               }
             }
@@ -136,6 +161,7 @@ public sealed class TextProcessingPipelineTests
         var logger = new RecordingLogger();
         var catastrophicRule = new CompiledTextRule
         {
+            GroupName = "PerfGroup",
             Name = "Catastrophic",
             Pattern = "(a+)+$",
             Replacement = "X",
@@ -148,7 +174,7 @@ public sealed class TextProcessingPipelineTests
         string? processed = TextProcessingPipeline.Process(adversarial, [catastrophicRule], logger);
 
         Assert.Equal(adversarial, processed);
-        Assert.Contains(logger.Warnings, w => w.Contains("Catastrophic", StringComparison.Ordinal));
+        Assert.Contains(logger.Warnings, w => w.Contains("PerfGroup", StringComparison.Ordinal) && w.Contains("Catastrophic", StringComparison.Ordinal));
     }
 
     private sealed class RecordingLogger : IAppLogger

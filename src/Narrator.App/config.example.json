@@ -13,119 +13,147 @@
     "maxChunkLength": 2000
   },
   "textProcessing": {
-    "rules": [
+    "groups": [
       {
-        "name": "Strip fenced code blocks",
-        "pattern": "(?m)^```[^\\n]*\\n[\\s\\S]*?^```[ \\t]*$",
-        "replacement": " ",
-        "isRegex": true,
-        "enabled": true
+        "name": "Code blocks",
+        "description": "Skip fenced Markdown code blocks so long source listings are not read aloud.",
+        "enabled": true,
+        "rules": [
+          {
+            "name": "Strip fenced code blocks",
+            "pattern": "(?m)^```[^\\n]*\\n[\\s\\S]*?^```[ \\t]*$",
+            "replacement": " ",
+            "isRegex": true,
+            "enabled": true
+          }
+        ]
       },
       {
-        "name": "Strip Markdown blockquote markers",
-        "pattern": "(?m)^[ \\t]{0,3}(?:>+[ \\t]+)+|(?m)^[ \\t]{0,3}>+[ \\t]*$",
-        "replacement": "",
-        "isRegex": true,
-        "enabled": true
+        "name": "Markdown structure",
+        "description": "Strip block-level Markdown syntax markers that carry no spoken value.",
+        "enabled": true,
+        "rules": [
+          {
+            "name": "Strip Markdown blockquote markers",
+            "pattern": "(?m)^[ \\t]{0,3}(?:>+[ \\t]+)+|(?m)^[ \\t]{0,3}>+[ \\t]*$",
+            "replacement": "",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip Markdown table separator rows",
+            "pattern": "(?m)^[ \\t]*(?:\\|[ \\t]*:?-{3,}:?[ \\t]*(?:\\|[ \\t]*:?-{3,}:?[ \\t]*)*\\|?|:?-{3,}:?[ \\t]*(?:\\|[ \\t]*:?-{3,}:?[ \\t]*)+)[ \\t]*$",
+            "replacement": "",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip Markdown table border pipes",
+            "pattern": "(?m)^[ \\t]*\\|(?>[ \\t]+)([^\\n]*\\S)(?>[ \\t]+)\\|[ \\t]*$",
+            "replacement": "$1",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip Markdown horizontal rules",
+            "pattern": "(?m)^[ \\t]*([-*_])(?:[ \\t]*\\1){2,}[ \\t]*$",
+            "replacement": "",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip Markdown task list markers",
+            "pattern": "(?m)^[ \\t]*[-*+][ \\t]+\\[[ xX]\\][ \\t]+",
+            "replacement": "",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip Markdown unordered list markers",
+            "pattern": "(?m)^[ \\t]*[-*+][ \\t]+",
+            "replacement": "",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip Markdown heading markers",
+            "pattern": "(?m)^[ \\t]{0,3}#{1,6}[ \\t]+",
+            "replacement": "",
+            "isRegex": true,
+            "enabled": true
+          }
+        ]
       },
       {
-        "name": "Strip Markdown table separator rows",
-        "pattern": "(?m)^[ \\t]*(?:\\|[ \\t]*:?-{3,}:?[ \\t]*(?:\\|[ \\t]*:?-{3,}:?[ \\t]*)*\\|?|:?-{3,}:?[ \\t]*(?:\\|[ \\t]*:?-{3,}:?[ \\t]*)+)[ \\t]*$",
-        "replacement": "",
-        "isRegex": true,
-        "enabled": true
+        "name": "Markdown inline",
+        "description": "Keep readable link, image, inline code, and emphasis text without Markdown delimiters.",
+        "enabled": true,
+        "rules": [
+          {
+            "name": "Markdown images to alt text",
+            "pattern": "(?<!\\\\)!\\[([^\\]]*)\\]\\((?:[^()\\s]|\\([^()\\s]*\\))*\\)",
+            "replacement": "$1",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Markdown inline links to text",
+            "pattern": "(?<!\\\\)\\[([^\\]]+)\\]\\((?:[^()\\s]|\\([^()\\s]*\\))*\\)",
+            "replacement": "$1",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip inline code backticks",
+            "pattern": "(?<!\\\\)`([^`\\n]+)`",
+            "replacement": "$1",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip Markdown bold-italic asterisks",
+            "pattern": "(?<![*\\\\])\\*\\*\\*(?=\\S)([^\\n*]+?)(?<=\\S)(?<!\\\\)\\*\\*\\*(?!\\*)",
+            "replacement": "$1",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip Markdown bold markers",
+            "pattern": "(?<![*\\\\])\\*\\*(?=\\S)([^\\n]+?)(?<=\\S)(?<!\\\\)\\*\\*(?!\\*)|(?<![\\w_\\\\])__(?=\\S)([^\\n]+?)(?<=\\S)(?<!\\\\)__(?![\\w_])",
+            "replacement": "$1$2",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip Markdown strikethrough markers",
+            "pattern": "(?<!\\\\)~~(?=\\S)([^\\n]+?)(?<=\\S)(?<!\\\\)~~",
+            "replacement": "$1",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip Markdown italic markers",
+            "pattern": "(?<![*\\\\])\\*(?=\\S)([^\\n*]+?)(?<=\\S)(?<!\\\\)\\*(?!\\*)|(?<![\\w_\\\\])_(?=\\S)([^\\n_]+?)(?<=\\S)(?<!\\\\)_(?![\\w_])",
+            "replacement": "$1$2",
+            "isRegex": true,
+            "enabled": true
+          }
+        ]
       },
       {
-        "name": "Strip Markdown table border pipes",
-        "pattern": "(?m)^[ \\t]*\\|(?>[ \\t]+)([^\\n]*\\S)(?>[ \\t]+)\\|[ \\t]*$",
-        "replacement": "$1",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Strip Markdown horizontal rules",
-        "pattern": "(?m)^[ \\t]*([-*_])(?:[ \\t]*\\1){2,}[ \\t]*$",
-        "replacement": "",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Strip Markdown task list markers",
-        "pattern": "(?m)^[ \\t]*[-*+][ \\t]+\\[[ xX]\\][ \\t]+",
-        "replacement": "",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Strip Markdown unordered list markers",
-        "pattern": "(?m)^[ \\t]*[-*+][ \\t]+",
-        "replacement": "",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Markdown images to alt text",
-        "pattern": "(?<!\\\\)!\\[([^\\]]*)\\]\\((?:[^()\\s]|\\([^()\\s]*\\))*\\)",
-        "replacement": "$1",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Markdown inline links to text",
-        "pattern": "(?<!\\\\)\\[([^\\]]+)\\]\\((?:[^()\\s]|\\([^()\\s]*\\))*\\)",
-        "replacement": "$1",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Strip inline code backticks",
-        "pattern": "(?<!\\\\)`([^`\\n]+)`",
-        "replacement": "$1",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Strip Markdown heading markers",
-        "pattern": "(?m)^[ \\t]{0,3}#{1,6}[ \\t]+",
-        "replacement": "",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Strip Markdown bold-italic asterisks",
-        "pattern": "(?<![*\\\\])\\*\\*\\*(?=\\S)([^\\n*]+?)(?<=\\S)(?<!\\\\)\\*\\*\\*(?!\\*)",
-        "replacement": "$1",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Strip Markdown bold markers",
-        "pattern": "(?<![*\\\\])\\*\\*(?=\\S)([^\\n]+?)(?<=\\S)(?<!\\\\)\\*\\*(?!\\*)|(?<![\\w_\\\\])__(?=\\S)([^\\n]+?)(?<=\\S)(?<!\\\\)__(?![\\w_])",
-        "replacement": "$1$2",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Strip Markdown strikethrough markers",
-        "pattern": "(?<!\\\\)~~(?=\\S)([^\\n]+?)(?<=\\S)(?<!\\\\)~~",
-        "replacement": "$1",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Strip Markdown italic markers",
-        "pattern": "(?<![*\\\\])\\*(?=\\S)([^\\n*]+?)(?<=\\S)(?<!\\\\)\\*(?!\\*)|(?<![\\w_\\\\])_(?=\\S)([^\\n_]+?)(?<=\\S)(?<!\\\\)_(?![\\w_])",
-        "replacement": "$1$2",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Pronounce SAPI",
-        "pattern": "\\bSAPI\\b",
-        "replacement": "S A P I",
-        "isRegex": true,
-        "ignoreCase": true,
-        "enabled": true
+        "name": "Pronunciation",
+        "description": "Custom pronunciation overrides for acronyms and technical terms.",
+        "enabled": true,
+        "rules": [
+          {
+            "name": "Pronounce SAPI",
+            "pattern": "\\bSAPI\\b",
+            "replacement": "S A P I",
+            "isRegex": true,
+            "ignoreCase": true,
+            "enabled": true
+          }
+        ]
       }
     ]
   }

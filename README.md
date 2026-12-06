@@ -42,7 +42,7 @@ dotnet build Narrator.sln -c Release
 - `ssml.pitch`: Optional Azure `<prosody pitch>` value: named, relative percentage (`-50%` to `+50%`), or signed `Hz`/`st` offset.
 - `ssml.cjkLatinBreakMs`: Optional pause duration in milliseconds (`0`–`2000`) inserted at CJK/Latin boundaries (`0` disables breaks).
 - `ssml.maxChunkLength`: Optional maximum characters per synthesis chunk (`200`–`10000`, default `2000`).
-- `textProcessing.rules`: Optional ordered array of replacement rules (`name`, `pattern`, `replacement`, `isRegex`, `ignoreCase`, `enabled`).
+- `textProcessing.groups`: Optional ordered array of rule groups (`name`, optional `description`, optional `enabled` defaulting to `true`, and `rules` array where each rule supports `name`, `pattern`, `replacement`, `isRegex`, `ignoreCase`, and `enabled`).
 
 ## Testing
 

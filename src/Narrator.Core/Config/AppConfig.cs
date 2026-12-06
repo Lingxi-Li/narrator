@@ -41,6 +41,7 @@ public sealed class SsmlConfig
 
 public sealed class CompiledTextRule
 {
+    public string? GroupName { get; init; }
     public required string Name { get; init; }
     public required string Pattern { get; init; }
     public required string Replacement { get; init; }

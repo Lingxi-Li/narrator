@@ -19,7 +19,13 @@ public sealed class PlaybackCoordinatorTests
                 "maxChunkLength": {{maxChunkLength}}
               },
               "textProcessing": {
-                "rules": {{rulesJson}}
+                "groups": [
+                  {
+                    "name": "Test rules",
+                    "description": "Unit test rule group.",
+                    "rules": {{rulesJson}}
+                  }
+                ]
               }
             }
             """;

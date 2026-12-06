@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Narrator.Core.Hotkey;
 using Narrator.Core.TextProcessing;
@@ -168,68 +169,98 @@ public static class ConfigLoader
             errors.Add($"ssml.maxChunkLength must be between 200 and 10000 (got {maxChunkLength}).");
         }
 
-        // Text processing rules
+        // Text processing rule groups
         var compiledRules = new List<CompiledTextRule>();
-        if (raw.TextProcessing?.Rules is not null)
+        if (raw.TextProcessing?.Groups is not null)
         {
-            for (int i = 0; i < raw.TextProcessing.Rules.Count; i++)
+            for (int g = 0; g < raw.TextProcessing.Groups.Count; g++)
             {
-                RawTextRule? rule = raw.TextProcessing.Rules[i];
-                if (rule is null)
+                RawTextRuleGroup? group = raw.TextProcessing.Groups[g];
+                if (group is null)
                 {
-                    errors.Add($"textProcessing.rules[{i}] must not be null.");
+                    errors.Add($"textProcessing.groups[{g}] must not be null.");
                     continue;
                 }
 
-                bool enabled = rule.Enabled ?? true;
-                if (!enabled)
+                if (string.IsNullOrWhiteSpace(group.Name))
+                {
+                    errors.Add($"textProcessing.groups[{g}]: name must be a non-empty string.");
+                    continue;
+                }
+
+                string groupName = group.Name.Trim();
+                if (group.Rules is null)
+                {
+                    errors.Add($"textProcessing.groups[{g}] ('{groupName}'): rules must be an array.");
+                    continue;
+                }
+
+                bool groupEnabled = group.Enabled ?? true;
+                if (!groupEnabled)
                 {
                     continue;
                 }
 
-                string ruleLabel = string.IsNullOrWhiteSpace(rule.Name)
-                    ? $"rule #{i}"
-                    : $"rule #{i} ('{rule.Name}')";
-
-                if (string.IsNullOrEmpty(rule.Pattern))
+                for (int r = 0; r < group.Rules.Count; r++)
                 {
-                    errors.Add($"textProcessing.rules[{i}] ({ruleLabel}): pattern must be a non-empty string.");
-                    continue;
-                }
-
-                bool isRegex = rule.IsRegex ?? false;
-                bool ignoreCase = rule.IgnoreCase ?? false;
-                string replacement = rule.Replacement ?? string.Empty;
-
-                Regex? compiledRegex = null;
-                if (isRegex)
-                {
-                    try
+                    RawTextRule? rule = group.Rules[r];
+                    if (rule is null)
                     {
-                        RegexOptions options = RegexOptions.CultureInvariant | RegexOptions.Compiled;
-                        if (ignoreCase)
-                        {
-                            options |= RegexOptions.IgnoreCase;
-                        }
-
-                        compiledRegex = new Regex(rule.Pattern, options, RegexMatchTimeout);
-                    }
-                    catch (ArgumentException ex)
-                    {
-                        errors.Add($"textProcessing.rules[{i}] ({ruleLabel}): invalid regex pattern: {ex.Message}");
+                        errors.Add($"textProcessing.groups[{g}] ('{groupName}').rules[{r}] must not be null.");
                         continue;
                     }
-                }
 
-                compiledRules.Add(new CompiledTextRule
-                {
-                    Name = string.IsNullOrWhiteSpace(rule.Name) ? $"Rule {i}" : rule.Name!.Trim(),
-                    Pattern = rule.Pattern,
-                    Replacement = replacement,
-                    IsRegex = isRegex,
-                    IgnoreCase = ignoreCase,
-                    CompiledRegex = compiledRegex,
-                });
+                    bool ruleEnabled = rule.Enabled ?? true;
+                    if (!ruleEnabled)
+                    {
+                        continue;
+                    }
+
+                    string ruleLabel = string.IsNullOrWhiteSpace(rule.Name)
+                        ? $"rule #{r}"
+                        : $"rule #{r} ('{rule.Name}')";
+
+                    if (string.IsNullOrEmpty(rule.Pattern))
+                    {
+                        errors.Add($"textProcessing.groups[{g}] ('{groupName}').rules[{r}] ({ruleLabel}): pattern must be a non-empty string.");
+                        continue;
+                    }
+
+                    bool isRegex = rule.IsRegex ?? false;
+                    bool ignoreCase = rule.IgnoreCase ?? false;
+                    string replacement = rule.Replacement ?? string.Empty;
+
+                    Regex? compiledRegex = null;
+                    if (isRegex)
+                    {
+                        try
+                        {
+                            RegexOptions options = RegexOptions.CultureInvariant | RegexOptions.Compiled;
+                            if (ignoreCase)
+                            {
+                                options |= RegexOptions.IgnoreCase;
+                            }
+
+                            compiledRegex = new Regex(rule.Pattern, options, RegexMatchTimeout);
+                        }
+                        catch (ArgumentException ex)
+                        {
+                            errors.Add($"textProcessing.groups[{g}] ('{groupName}').rules[{r}] ({ruleLabel}): invalid regex pattern: {ex.Message}");
+                            continue;
+                        }
+                    }
+
+                    compiledRules.Add(new CompiledTextRule
+                    {
+                        GroupName = groupName,
+                        Name = string.IsNullOrWhiteSpace(rule.Name) ? $"Rule {r}" : rule.Name!.Trim(),
+                        Pattern = rule.Pattern,
+                        Replacement = replacement,
+                        IsRegex = isRegex,
+                        IgnoreCase = ignoreCase,
+                        CompiledRegex = compiledRegex,
+                    });
+                }
             }
         }
 
@@ -444,8 +475,17 @@ public static class ConfigLoader
         public int? MaxChunkLength { get; set; }
     }
 
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     private sealed class RawTextProcessingConfig
     {
+        public List<RawTextRuleGroup?>? Groups { get; set; }
+    }
+
+    private sealed class RawTextRuleGroup
+    {
+        public string? Name { get; set; }
+        public string? Description { get; set; }
+        public bool? Enabled { get; set; }
         public List<RawTextRule?>? Rules { get; set; }
     }
 

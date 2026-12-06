@@ -42,7 +42,10 @@ public static class TextProcessingPipeline
                 }
                 catch (RegexMatchTimeoutException)
                 {
-                    logger?.Warn($"Text processing regex rule #{i} ('{rule.Name}') timed out and was skipped.");
+                    string label = string.IsNullOrWhiteSpace(rule.GroupName)
+                        ? $"rule #{i} ('{rule.Name}')"
+                        : $"group '{rule.GroupName}', rule #{i} ('{rule.Name}')";
+                    logger?.Warn($"Text processing regex {label} timed out and was skipped.");
                 }
             }
             else

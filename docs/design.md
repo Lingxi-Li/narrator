@@ -325,119 +325,147 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
     "maxChunkLength": 2000
   },
   "textProcessing": {
-    "rules": [
+    "groups": [
       {
-        "name": "Strip fenced code blocks",
-        "pattern": "(?m)^```[^\\n]*\\n[\\s\\S]*?^```[ \\t]*$",
-        "replacement": " ",
-        "isRegex": true,
-        "enabled": true
+        "name": "Code blocks",
+        "description": "Skip fenced Markdown code blocks so long source listings are not read aloud.",
+        "enabled": true,
+        "rules": [
+          {
+            "name": "Strip fenced code blocks",
+            "pattern": "(?m)^```[^\\n]*\\n[\\s\\S]*?^```[ \\t]*$",
+            "replacement": " ",
+            "isRegex": true,
+            "enabled": true
+          }
+        ]
       },
       {
-        "name": "Strip Markdown blockquote markers",
-        "pattern": "(?m)^[ \\t]{0,3}(?:>+[ \\t]+)+|(?m)^[ \\t]{0,3}>+[ \\t]*$",
-        "replacement": "",
-        "isRegex": true,
-        "enabled": true
+        "name": "Markdown structure",
+        "description": "Strip block-level Markdown syntax markers that carry no spoken value.",
+        "enabled": true,
+        "rules": [
+          {
+            "name": "Strip Markdown blockquote markers",
+            "pattern": "(?m)^[ \\t]{0,3}(?:>+[ \\t]+)+|(?m)^[ \\t]{0,3}>+[ \\t]*$",
+            "replacement": "",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip Markdown table separator rows",
+            "pattern": "(?m)^[ \\t]*(?:\\|[ \\t]*:?-{3,}:?[ \\t]*(?:\\|[ \\t]*:?-{3,}:?[ \\t]*)*\\|?|:?-{3,}:?[ \\t]*(?:\\|[ \\t]*:?-{3,}:?[ \\t]*)+)[ \\t]*$",
+            "replacement": "",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip Markdown table border pipes",
+            "pattern": "(?m)^[ \\t]*\\|(?>[ \\t]+)([^\\n]*\\S)(?>[ \\t]+)\\|[ \\t]*$",
+            "replacement": "$1",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip Markdown horizontal rules",
+            "pattern": "(?m)^[ \\t]*([-*_])(?:[ \\t]*\\1){2,}[ \\t]*$",
+            "replacement": "",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip Markdown task list markers",
+            "pattern": "(?m)^[ \\t]*[-*+][ \\t]+\\[[ xX]\\][ \\t]+",
+            "replacement": "",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip Markdown unordered list markers",
+            "pattern": "(?m)^[ \\t]*[-*+][ \\t]+",
+            "replacement": "",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip Markdown heading markers",
+            "pattern": "(?m)^[ \\t]{0,3}#{1,6}[ \\t]+",
+            "replacement": "",
+            "isRegex": true,
+            "enabled": true
+          }
+        ]
       },
       {
-        "name": "Strip Markdown table separator rows",
-        "pattern": "(?m)^[ \\t]*(?:\\|[ \\t]*:?-{3,}:?[ \\t]*(?:\\|[ \\t]*:?-{3,}:?[ \\t]*)*\\|?|:?-{3,}:?[ \\t]*(?:\\|[ \\t]*:?-{3,}:?[ \\t]*)+)[ \\t]*$",
-        "replacement": "",
-        "isRegex": true,
-        "enabled": true
+        "name": "Markdown inline",
+        "description": "Keep readable link, image, inline code, and emphasis text without Markdown delimiters.",
+        "enabled": true,
+        "rules": [
+          {
+            "name": "Markdown images to alt text",
+            "pattern": "(?<!\\\\)!\\[([^\\]]*)\\]\\((?:[^()\\s]|\\([^()\\s]*\\))*\\)",
+            "replacement": "$1",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Markdown inline links to text",
+            "pattern": "(?<!\\\\)\\[([^\\]]+)\\]\\((?:[^()\\s]|\\([^()\\s]*\\))*\\)",
+            "replacement": "$1",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip inline code backticks",
+            "pattern": "(?<!\\\\)`([^`\\n]+)`",
+            "replacement": "$1",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip Markdown bold-italic asterisks",
+            "pattern": "(?<![*\\\\])\\*\\*\\*(?=\\S)([^\\n*]+?)(?<=\\S)(?<!\\\\)\\*\\*\\*(?!\\*)",
+            "replacement": "$1",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip Markdown bold markers",
+            "pattern": "(?<![*\\\\])\\*\\*(?=\\S)([^\\n]+?)(?<=\\S)(?<!\\\\)\\*\\*(?!\\*)|(?<![\\w_\\\\])__(?=\\S)([^\\n]+?)(?<=\\S)(?<!\\\\)__(?![\\w_])",
+            "replacement": "$1$2",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip Markdown strikethrough markers",
+            "pattern": "(?<!\\\\)~~(?=\\S)([^\\n]+?)(?<=\\S)(?<!\\\\)~~",
+            "replacement": "$1",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip Markdown italic markers",
+            "pattern": "(?<![*\\\\])\\*(?=\\S)([^\\n*]+?)(?<=\\S)(?<!\\\\)\\*(?!\\*)|(?<![\\w_\\\\])_(?=\\S)([^\\n_]+?)(?<=\\S)(?<!\\\\)_(?![\\w_])",
+            "replacement": "$1$2",
+            "isRegex": true,
+            "enabled": true
+          }
+        ]
       },
       {
-        "name": "Strip Markdown table border pipes",
-        "pattern": "(?m)^[ \\t]*\\|(?>[ \\t]+)([^\\n]*\\S)(?>[ \\t]+)\\|[ \\t]*$",
-        "replacement": "$1",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Strip Markdown horizontal rules",
-        "pattern": "(?m)^[ \\t]*([-*_])(?:[ \\t]*\\1){2,}[ \\t]*$",
-        "replacement": "",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Strip Markdown task list markers",
-        "pattern": "(?m)^[ \\t]*[-*+][ \\t]+\\[[ xX]\\][ \\t]+",
-        "replacement": "",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Strip Markdown unordered list markers",
-        "pattern": "(?m)^[ \\t]*[-*+][ \\t]+",
-        "replacement": "",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Markdown images to alt text",
-        "pattern": "(?<!\\\\)!\\[([^\\]]*)\\]\\((?:[^()\\s]|\\([^()\\s]*\\))*\\)",
-        "replacement": "$1",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Markdown inline links to text",
-        "pattern": "(?<!\\\\)\\[([^\\]]+)\\]\\((?:[^()\\s]|\\([^()\\s]*\\))*\\)",
-        "replacement": "$1",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Strip inline code backticks",
-        "pattern": "(?<!\\\\)`([^`\\n]+)`",
-        "replacement": "$1",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Strip Markdown heading markers",
-        "pattern": "(?m)^[ \\t]{0,3}#{1,6}[ \\t]+",
-        "replacement": "",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Strip Markdown bold-italic asterisks",
-        "pattern": "(?<![*\\\\])\\*\\*\\*(?=\\S)([^\\n*]+?)(?<=\\S)(?<!\\\\)\\*\\*\\*(?!\\*)",
-        "replacement": "$1",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Strip Markdown bold markers",
-        "pattern": "(?<![*\\\\])\\*\\*(?=\\S)([^\\n]+?)(?<=\\S)(?<!\\\\)\\*\\*(?!\\*)|(?<![\\w_\\\\])__(?=\\S)([^\\n]+?)(?<=\\S)(?<!\\\\)__(?![\\w_])",
-        "replacement": "$1$2",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Strip Markdown strikethrough markers",
-        "pattern": "(?<!\\\\)~~(?=\\S)([^\\n]+?)(?<=\\S)(?<!\\\\)~~",
-        "replacement": "$1",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Strip Markdown italic markers",
-        "pattern": "(?<![*\\\\])\\*(?=\\S)([^\\n*]+?)(?<=\\S)(?<!\\\\)\\*(?!\\*)|(?<![\\w_\\\\])_(?=\\S)([^\\n_]+?)(?<=\\S)(?<!\\\\)_(?![\\w_])",
-        "replacement": "$1$2",
-        "isRegex": true,
-        "enabled": true
-      },
-      {
-        "name": "Pronounce SAPI",
-        "pattern": "\\bSAPI\\b",
-        "replacement": "S A P I",
-        "isRegex": true,
-        "ignoreCase": true,
-        "enabled": true
+        "name": "Pronunciation",
+        "description": "Custom pronunciation overrides for acronyms and technical terms.",
+        "enabled": true,
+        "rules": [
+          {
+            "name": "Pronounce SAPI",
+            "pattern": "\\bSAPI\\b",
+            "replacement": "S A P I",
+            "isRegex": true,
+            "ignoreCase": true,
+            "enabled": true
+          }
+        ]
       }
     ]
   }
@@ -467,7 +495,7 @@ Deserialization uses `System.Text.Json` with `PropertyNameCaseInsensitive = true
 | `ssml.pitch` | No | `"default"` | Azure-supported `<prosody pitch>`: named (`default`, `x-low`, `low`, `medium`, `high`, `x-high`), relative percentage in `[-50%, +50%]`, or signed Hz/semitone offset (`^[+-]\d+(\.\d+)?(Hz\|st)$`). |
 | `ssml.cjkLatinBreakMs` | No | `0` | Integer in `[0, 2000]`. |
 | `ssml.maxChunkLength` | No | `2000` | Integer in `[200, 10000]`. |
-| `textProcessing.rules` | No | `[]` | Each enabled rule requires non-empty `pattern`; when `isRegex` is `true`, pattern must compile with a 200 ms match timeout; `replacement` defaults to `""`, `isRegex` to `false`, `ignoreCase` to `false`, `enabled` to `true`. |
+| `textProcessing.groups` | No | `[]` | Ordered array of rule groups (`name` required non-empty string, optional `description`, optional `enabled` defaulting to `true`, and required `rules` array, which may be empty `[]`); unmapped keys directly under `textProcessing` (such as legacy `rules`) are rejected; each enabled rule in an enabled group requires non-empty `pattern` (compiled with a 200 ms match timeout when `isRegex` is `true`); `replacement` defaults to `""`, `isRegex` to `false`, `ignoreCase` to `false`, `enabled` to `true`. |
 
 In addition to per-field checks, `ConfigLoader` verifies that the empty SSML envelope produced for the configured `voiceName`, `lang`, `rate`, and `pitch` fits well within the 48,000-byte SSML chunk budget (specifically `<= 4,096` bytes).
 
@@ -478,7 +506,7 @@ The pipeline strictly separates plain-text rules, Unicode/XML sanitization, SSML
 ### Stage 1: Ordered Plain-Text Rules (`TextProcessingPipeline`)
 
 1. Normalize line endings (`\r\n` and `\r` -> `\n`) and strip non-semantic invisible format characters (`U+00AD` soft hyphen, `U+200B` zero-width space, `U+2060` word joiner, and `U+FEFF` BOM) so they never incur Azure billing or break line-start rules.
-2. Apply enabled `textProcessing.rules` in declared order:
+2. Apply enabled rules flattened in declared order from enabled `textProcessing.groups`:
    - `isRegex == true`: run the precompiled `Regex` (`RegexOptions.CultureInvariant`, optional `RegexOptions.IgnoreCase`, 200 ms match timeout); if `RegexMatchTimeoutException` occurs, log the rule name/index and skip that rule.
    - `isRegex == false`: run `string.Replace` with `Ordinal` or `OrdinalIgnoreCase`.
 3. Normalize whitespace: collapse runs of horizontal whitespace (`[ \t]+`) to a single space, trim trailing spaces per line, collapse 3+ consecutive newlines to `\n\n`, and trim leading/trailing whitespace.
