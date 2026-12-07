@@ -143,6 +143,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
                 Visible = showTrayIcon,
                 Text = TruncateTooltip("Narrator"),
             };
+            _notifyIcon.MouseClick += OnTrayIconMouseClick;
 
             _hotkeyWindow.HotkeyPressed += OnHotkeyPressed;
 
@@ -319,6 +320,28 @@ public sealed class NarratorApplicationContext : ApplicationContext
     private void OnPlaybackStateChanged(PlaybackState _)
     {
         PostToUiThread(UpdateTrayStatusOnUiThread);
+    }
+
+    private async void OnTrayIconMouseClick(object? sender, MouseEventArgs e)
+    {
+        try
+        {
+            await HandleTrayIconMouseClickAsync(e.Button);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Unhandled exception during tray icon click.", ex);
+        }
+    }
+
+    internal Task HandleTrayIconMouseClickAsync(MouseButtons button)
+    {
+        if (button != MouseButtons.Left)
+        {
+            return Task.CompletedTask;
+        }
+
+        return ReloadConfigurationAsync();
     }
 
     private async void OnReloadClicked(object? sender, EventArgs e)
@@ -618,6 +641,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
             _hotkeyWindow.HotkeyPressed -= OnHotkeyPressed;
             _hotkeyWindow.Dispose();
 
+            _notifyIcon.MouseClick -= OnTrayIconMouseClick;
             _notifyIcon.Visible = false;
             _notifyIcon.Dispose();
             _contextMenu.Dispose();
@@ -655,6 +679,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
 
             if (_notifyIcon is not null)
             {
+                _notifyIcon.MouseClick -= OnTrayIconMouseClick;
                 _notifyIcon.Visible = false;
                 _notifyIcon.Dispose();
             }

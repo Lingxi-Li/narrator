@@ -1342,6 +1342,59 @@ public sealed class NarratorApplicationContextTests
         }
     }
 
+    [Fact]
+    public void TrayIcon_LeftClickReloadsConfiguration_AndRightOrMiddleClickIsIgnored()
+    {
+        string configPath = WriteTempConfig("key-v1", region: "southeastasia");
+        try
+        {
+            RunOnWinFormsStaThread(async () =>
+            {
+                var hotkey = new FakeGlobalHotkey();
+                var createdEngines = new List<StubSpeechEngine>();
+
+                using var context = new NarratorApplicationContext(
+                    configPath,
+                    NullAppLogger.Instance,
+                    new StubClipboardReader("hello"),
+                    hotkey,
+                    (cfg, _) =>
+                    {
+                        var eng = new StubSpeechEngine(totalResourceCount: cfg.Resources.Count);
+                        createdEngines.Add(eng);
+                        return eng;
+                    },
+                    reloadStopTimeout: TimeSpan.FromSeconds(1),
+                    exitTotalTimeout: TimeSpan.FromSeconds(1));
+
+                Assert.Single(createdEngines);
+                Assert.Equal("key-v1", context.ActiveConfig!.AzureSpeech.Resources[0].Key);
+
+                File.WriteAllText(
+                    configPath,
+                    """{ "azureSpeech": { "region": "eastus", "resources": [{ "name": "Primary", "key": "key-v2" }] } }""");
+
+                // Right-click and middle-click must not trigger reload.
+                await context.HandleTrayIconMouseClickAsync(MouseButtons.Right);
+                await context.HandleTrayIconMouseClickAsync(MouseButtons.Middle);
+                Assert.Single(createdEngines);
+                Assert.Equal("key-v1", context.ActiveConfig!.AzureSpeech.Resources[0].Key);
+
+                // Left single-click triggers reload and commits updated configuration.
+                await context.HandleTrayIconMouseClickAsync(MouseButtons.Left);
+                Assert.Equal(2, createdEngines.Count);
+                Assert.True(createdEngines[0].Disposed);
+                Assert.Same(createdEngines[1], context.ActiveEngine);
+                Assert.Equal("key-v2", context.ActiveConfig!.AzureSpeech.Resources[0].Key);
+                Assert.Equal("eastus", context.ActiveConfig!.AzureSpeech.Resources[0].Region);
+            });
+        }
+        finally
+        {
+            File.Delete(configPath);
+        }
+    }
+
     private sealed class FakeSynthesizerAdapter(
         Action onOpen,
         Func<string, Task<SynthesizerCallResult>> onSpeak,

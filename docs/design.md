@@ -148,6 +148,7 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
 
 - `NarratorApplicationContext` inherits from `System.Windows.Forms.ApplicationContext` and never creates a visible `Form`.
 - It creates a `NotifyIcon` with programmatically generated 32x32 icons (`TrayIconFactory`, converted via `GetHicon` with `DestroyIcon` cleanup of the temporary native handle after cloning) and a `ContextMenuStrip` containing two items: **Reload configuration** and **Exit**.
+- Left-clicking the tray icon (`NotifyIcon.MouseClick` with `MouseButtons.Left`) triggers the same **Reload configuration** flow as the tray menu item; right-click opens the context menu and other mouse buttons are ignored.
 - Idle (blue), active-speaking (green), resource-checking (amber yellow `#D97706`), and non-transient error/alert (red) `Icon` instances are pre-created once on startup and swapped on the UI thread via the captured `SynchronizationContext`.
 - Tray icon and tooltip text (capped to WinForms' 63-character limit) are updated exclusively on the UI thread by reading live coordinator state and alert status in priority order:
   1. Yellow + `Narrator - Checking (<resourceName>)` while startup or reload resource health checks are in progress.
