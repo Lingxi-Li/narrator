@@ -4,11 +4,11 @@
     "voiceName": "zh-CN-Xiaoxiao2:DragonHDFlashLatestNeural",
     "resources": [
       {
-        "name": "Primary",
+        "name": "SoutheastAsia",
         "key": "YOUR_AZURE_SPEECH_KEY"
       },
       {
-        "name": "Backup",
+        "name": "EastAsia",
         "key": "YOUR_AZURE_SPEECH_KEY",
         "region": "eastasia"
       }

@@ -653,125 +653,83 @@ public sealed class AzureSpeechEngineTests
     }
 
     [Fact]
-    public async Task BackgroundReconnect_SuppressedAfterQuotaOrAuthAlert_AndResumesAfterCompleted()
+    public async Task CandidatePoolExhausted_DisposesSlotSuppressesPreconnect_AndReturnsAlertWithoutSdkCalls()
     {
-        var outcomes = new Queue<SynthesizerCallResult>();
-        outcomes.Enqueue(new SynthesizerCallResult(
-            Completed: false,
-            Canceled: true,
-            CancellationSummary: "HTTP 403",
-            CancellationReason: CancellationReason.Error,
-            ErrorCode: CancellationErrorCode.AuthenticationFailure,
-            ErrorDetails: "WebSocket upgrade failed: Authentication error (403)."));
-        outcomes.Enqueue(new SynthesizerCallResult(Completed: true, Canceled: false, CancellationSummary: null));
-
         var createdAdapters = new List<FakeSynthesizerAdapter>();
-        var reconnectAfterSuccess = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int openCalls = 0;
+        int speakCalls = 0;
 
         using var engine = new AzureSpeechEngine(
             () =>
             {
                 var adapter = new FakeSynthesizerAdapter(
-                    onOpenConnection: () =>
+                    onOpenConnection: () => Interlocked.Increment(ref openCalls),
+                    onSpeak: _ =>
                     {
-                        Interlocked.Increment(ref openCalls);
-                        reconnectAfterSuccess.TrySetResult();
-                    },
-                    onSpeak: _ => Task.FromResult(outcomes.Dequeue()));
+                        Interlocked.Increment(ref speakCalls);
+                        return Task.FromResult(new SynthesizerCallResult(
+                            Completed: false,
+                            Canceled: true,
+                            CancellationSummary: "HTTP 403",
+                            CancellationReason: CancellationReason.Error,
+                            ErrorCode: CancellationErrorCode.AuthenticationFailure,
+                            ErrorDetails: "WebSocket upgrade failed: Authentication error (403)."));
+                    });
                 createdAdapters.Add(adapter);
                 return adapter;
             },
             NullAppLogger.Instance,
             idleReconnectBaseDelay: TimeSpan.FromMilliseconds(15));
 
-        // 1. First synthesis fails with HTTP 403 -> classified as QuotaOrAccessDenied and suppresses background reconnect.
+        Assert.Equal(1, engine.TotalResourceCount);
+        Assert.Equal(1, engine.AvailableResourceCount);
+
+        // 1. Only resource fails with HTTP 403 -> removed from candidate pool (0/1), adapter disposed, returns alert.
         SpeechChunkResult first = await engine.SpeakSsmlAsync("<speak>1</speak>", CancellationToken.None);
         Assert.Equal(SpeechSynthesisOutcome.QuotaOrAccessDenied, first.Outcome);
+        Assert.Equal(0, engine.AvailableResourceCount);
+        Assert.Equal(0, engine.ActiveSlotCount);
         Assert.Single(createdAdapters);
         Assert.True(createdAdapters[0].Disposed);
 
-        // Explicit Preconnect while suppressed must not open any connection or recreate adapter.
+        // 2. Explicit Preconnect and BeginUtterance while pool is empty must not open any connection or create adapters.
         engine.Preconnect();
+        engine.BeginUtterance();
         await Task.Delay(60);
         Assert.Equal(0, Volatile.Read(ref openCalls));
         Assert.Single(createdAdapters);
 
-        // 2. Manual retry canceled before SDK start must keep suppression intact.
-        using (var canceledCts = new CancellationTokenSource())
-        {
-            canceledCts.Cancel();
-            SpeechChunkResult canceled = await engine.SpeakSsmlAsync("<speak>cancel</speak>", canceledCts.Token);
-            Assert.Equal(SpeechSynthesisOutcome.CanceledByUser, canceled.Outcome);
-        }
-
-        engine.Preconnect();
-        await Task.Delay(60);
-        Assert.Equal(0, Volatile.Read(ref openCalls));
-
-        // 3. Subsequent manual retry succeeds -> clears suppression and re-enables background preconnect/reconnect.
+        // 3. Direct SpeakSsmlAsync while pool is empty returns the last exhaustion outcome with zero SDK calls.
         SpeechChunkResult second = await engine.SpeakSsmlAsync("<speak>2</speak>", CancellationToken.None);
-        Assert.Equal(SpeechSynthesisOutcome.Completed, second.Outcome);
-        Assert.Equal(2, createdAdapters.Count);
-
-        // Idle disconnect on the recovered adapter now triggers automatic background reconnect again.
-        createdAdapters[1].RaiseConnected();
-        createdAdapters[1].RaiseDisconnected();
-        await reconnectAfterSuccess.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal(1, Volatile.Read(ref openCalls));
+        Assert.Equal(SpeechSynthesisOutcome.QuotaOrAccessDenied, second.Outcome);
+        Assert.Equal(1, Volatile.Read(ref speakCalls));
+        Assert.Single(createdAdapters);
     }
 
     [Fact]
-    public async Task BackgroundReconnectSuppression_PersistsAcrossAdmittedMidFlightCancelGenericFailureAndPendingReconnect()
+    public async Task CandidatePoolExhausted_CancelsPendingIdleReconnectOnLastResource()
     {
         int speakCalls = 0;
         int openCalls = 0;
-        var midFlightSpeakStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var finishMidFlightSpeak = new TaskCompletionSource<SynthesizerCallResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         var createdAdapters = new List<FakeSynthesizerAdapter>();
 
         using var engine = new AzureSpeechEngine(
             () =>
             {
-                FakeSynthesizerAdapter? adapter = null;
-                adapter = new FakeSynthesizerAdapter(
+                var adapter = new FakeSynthesizerAdapter(
                     onOpenConnection: () => Interlocked.Increment(ref openCalls),
                     onSpeak: _ =>
                     {
                         int n = Interlocked.Increment(ref speakCalls);
-                        return n switch
-                        {
-                            // Call 1: initial healthy synthesis so adapter has connected once.
-                            1 => Task.FromResult(new SynthesizerCallResult(Completed: true, Canceled: false, CancellationSummary: null)),
-                            // Call 2: quota exhausted while a delayed idle reconnect was pending -> latches suppression.
-                            2 => Task.FromResult(new SynthesizerCallResult(
+                        return n == 1
+                            ? Task.FromResult(new SynthesizerCallResult(Completed: true, Canceled: false, CancellationSummary: null))
+                            : Task.FromResult(new SynthesizerCallResult(
                                 Completed: false,
                                 Canceled: true,
                                 CancellationSummary: "Quota exceeded",
                                 CancellationReason: CancellationReason.Error,
                                 ErrorCode: CancellationErrorCode.Forbidden,
-                                ErrorDetails: "Out of call volume quota")),
-                            // Call 3: admitted manual retry canceled mid-flight (dispatches Stop + Disconnected + DrainStop).
-                            3 => StartMidFlight(adapter!, midFlightSpeakStarted, finishMidFlightSpeak),
-                            // Call 4: subsequent generic transient failure -> must keep suppression latched.
-                            _ => Task.FromResult(new SynthesizerCallResult(
-                                Completed: false,
-                                Canceled: true,
-                                CancellationSummary: "Timeout",
-                                CancellationReason: CancellationReason.Error,
-                                ErrorCode: CancellationErrorCode.ServiceTimeout,
-                                ErrorDetails: "Timeout while synthesizing.")),
-                        };
-                    },
-                    onStop: () =>
-                    {
-                        adapter!.RaiseDisconnected();
-                        finishMidFlightSpeak.TrySetResult(new SynthesizerCallResult(
-                            Completed: false,
-                            Canceled: true,
-                            CancellationSummary: "Canceled",
-                            CancellationReason: CancellationReason.CancelledByUser));
-                        return Task.CompletedTask;
+                                ErrorDetails: "Out of call volume quota"));
                     });
                 createdAdapters.Add(adapter);
                 return adapter;
@@ -784,64 +742,43 @@ public sealed class AzureSpeechEngineTests
         createdAdapters[0].RaiseConnected();
         createdAdapters[0].RaiseDisconnected();
 
-        // 2. Before the delayed reconnect fires, call 2 fails with Forbidden -> cancels pending reconnect and latches suppression.
+        // 2. Before delayed reconnect fires, call 2 hits Forbidden -> removes resource, cancels pending reconnect, empties pool.
         Assert.Equal(SpeechSynthesisOutcome.QuotaExceeded, (await engine.SpeakSsmlAsync("<speak>2</speak>", CancellationToken.None)).Outcome);
+        Assert.Equal(0, engine.AvailableResourceCount);
         await Task.Delay(140);
         Assert.Equal(0, Volatile.Read(ref openCalls));
-
-        // 3. Admitted manual retry creates replacement adapter, enters synthesis, and is canceled mid-flight.
-        //    DrainStopAndCleanupAsync and OnAdapterDisconnected must NOT re-warm while suppressed.
-        using (var cts = new CancellationTokenSource())
-        {
-            Task<SpeechChunkResult> midFlightTask = engine.SpeakSsmlAsync("<speak>3</speak>", cts.Token);
-            await midFlightSpeakStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            cts.Cancel();
-            Assert.Equal(SpeechSynthesisOutcome.CanceledByUser, (await midFlightTask.WaitAsync(TimeSpan.FromSeconds(5))).Outcome);
-        }
-
-        await Task.Delay(120);
-        Assert.Equal(2, createdAdapters.Count);
-        Assert.Equal(0, Volatile.Read(ref openCalls));
-
-        // 4. Subsequent generic timeout failure keeps suppression intact (no background reconnect).
-        Assert.Equal(SpeechSynthesisOutcome.Failed, (await engine.SpeakSsmlAsync("<speak>4</speak>", CancellationToken.None)).Outcome);
-        engine.Preconnect();
-        await Task.Delay(120);
-        Assert.Equal(0, Volatile.Read(ref openCalls));
-
-        static Task<SynthesizerCallResult> StartMidFlight(
-            FakeSynthesizerAdapter adapter,
-            TaskCompletionSource started,
-            TaskCompletionSource<SynthesizerCallResult> finish)
-        {
-            adapter.RaiseConnected();
-            started.TrySetResult();
-            return finish.Task;
-        }
     }
 
     [Fact]
-    public async Task MultiResourceFailover_SwitchesOneWayOnNonTransientError_AndOnlyTurnsAlertWhenAllExhausted()
+    public async Task RandomRouting_MaintainsAtMostTwoConnections_ReusesWarmSlotsAndEvictsThird()
     {
         AzureSpeechResourceConfig[] resources =
         [
-            new() { Name = "Primary", Key = "k1", Region = "southeastasia" },
-            new() { Name = "Backup-1", Key = "k2", Region = "eastasia" },
-            new() { Name = "Backup-2", Key = "k3", Region = "eastus" },
+            new() { Name = "R0", Key = "k0", Region = "southeastasia" },
+            new() { Name = "R1", Key = "k1", Region = "eastasia" },
+            new() { Name = "R2", Key = "k2", Region = "japaneast" },
         ];
 
-        var speakOrder = new List<int>();
+        // Sequence of random picks over [0, 1, 2]:
+        //   ctor next=0 -> Utt1 (cur=0, next=1) -> Utt2 (cur=1, next=0: both warm, zero switch!)
+        //   -> Utt3 (cur=0, next=2: evicts R1, warms R2) -> Utt4 (cur=2, next=2: evicts R0, keeps R2 warm)
+        var randomPicks = new Queue<int>([0, 1, 0, 2, 2]);
         var openOrder = new List<int>();
-        var adaptersByResource = new Dictionary<int, FakeSynthesizerAdapter>();
-        var primaryOpen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var backup2IdleReconnect = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        int backup1Calls = 0;
+        var speakOrder = new List<int>();
+        var adaptersByResource = new Dictionary<int, List<FakeSynthesizerAdapter>>();
+        var openSignals = new Dictionary<int, TaskCompletionSource>
+        {
+            [0] = new(TaskCreationOptions.RunContinuationsAsynchronously),
+            [1] = new(TaskCreationOptions.RunContinuationsAsynchronously),
+            [2] = new(TaskCreationOptions.RunContinuationsAsynchronously),
+        };
 
         using var engine = new AzureSpeechEngine(
             resources,
             resourceIndex =>
             {
-                var adapter = new FakeSynthesizerAdapter(
+                FakeSynthesizerAdapter? adapter = null;
+                adapter = new FakeSynthesizerAdapter(
                     onOpenConnection: () =>
                     {
                         lock (openOrder)
@@ -849,14 +786,121 @@ public sealed class AzureSpeechEngineTests
                             openOrder.Add(resourceIndex);
                         }
 
-                        if (resourceIndex == 0)
+                        adapter!.RaiseConnected();
+                        openSignals[resourceIndex].TrySetResult();
+                    },
+                    onSpeak: _ =>
+                    {
+                        lock (speakOrder)
                         {
-                            primaryOpen.TrySetResult();
+                            speakOrder.Add(resourceIndex);
                         }
-                        else if (resourceIndex == 2)
+
+                        return Task.FromResult(new SynthesizerCallResult(Completed: true, Canceled: false, CancellationSummary: null));
+                    });
+
+                lock (adaptersByResource)
+                {
+                    if (!adaptersByResource.TryGetValue(resourceIndex, out List<FakeSynthesizerAdapter>? list))
+                    {
+                        list = [];
+                        adaptersByResource[resourceIndex] = list;
+                    }
+
+                    list.Add(adapter);
+                }
+
+                return adapter;
+            },
+            NullAppLogger.Instance,
+            nextRandomIndex: _ => randomPicks.Dequeue());
+
+        Assert.Equal(3, engine.TotalResourceCount);
+        Assert.Equal(3, engine.AvailableResourceCount);
+
+        // Startup Preconnect warms only the initial next resource (R0).
+        engine.Preconnect();
+        await openSignals[0].Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal([0], openOrder);
+        Assert.Equal(1, engine.ActiveSlotCount);
+
+        // Utterance 1: promotes R0 -> current (already warm), picks next=R1 -> warms R1 in background (2 slots).
+        engine.BeginUtterance();
+        await openSignals[1].Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(2, engine.ActiveSlotCount);
+        Assert.Equal(SpeechSynthesisOutcome.Completed, (await engine.SpeakSsmlAsync("<speak>1a</speak>", CancellationToken.None)).Outcome);
+        // Chunk 2 of Utterance 1 stays on current (R0) without rotating.
+        Assert.Equal(SpeechSynthesisOutcome.Completed, (await engine.SpeakSsmlAsync("<speak>1b</speak>", CancellationToken.None)).Outcome);
+        Assert.Equal([0, 0], speakOrder);
+        Assert.Equal([0, 1], openOrder);
+
+        // Utterance 2: promotes R1 -> current, picks next=R0 -> both R1 and R0 are ALREADY in the 2 slots: ZERO switch!
+        engine.BeginUtterance();
+        Assert.Equal(2, engine.ActiveSlotCount);
+        Assert.False(adaptersByResource[0][0].Disposed);
+        Assert.False(adaptersByResource[1][0].Disposed);
+        Assert.Equal(SpeechSynthesisOutcome.Completed, (await engine.SpeakSsmlAsync("<speak>2</speak>", CancellationToken.None)).Outcome);
+        Assert.Equal([0, 0, 1], speakOrder);
+        Assert.Equal([0, 1], openOrder); // No new OpenConnection calls!
+
+        // Utterance 3: promotes R0 -> current, picks next=R2 -> evicts R1, keeps R0 warm, warms R2 (still <= 2 slots).
+        engine.BeginUtterance();
+        await openSignals[2].Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(2, engine.ActiveSlotCount);
+        Assert.True(adaptersByResource[1][0].Disposed);
+        Assert.False(adaptersByResource[0][0].Disposed);
+        Assert.Equal(SpeechSynthesisOutcome.Completed, (await engine.SpeakSsmlAsync("<speak>3</speak>", CancellationToken.None)).Outcome);
+        Assert.Equal([0, 0, 1, 0], speakOrder);
+        Assert.Equal([0, 1, 2], openOrder);
+
+        // Utterance 4: promotes R2 -> current, picks next=R2 (same as current) -> evicts R0, keeps R2 warm (1 slot, zero switch on R2).
+        engine.BeginUtterance();
+        Assert.Equal(1, engine.ActiveSlotCount);
+        Assert.True(adaptersByResource[0][0].Disposed);
+        Assert.False(adaptersByResource[2][0].Disposed);
+        Assert.Equal(SpeechSynthesisOutcome.Completed, (await engine.SpeakSsmlAsync("<speak>4</speak>", CancellationToken.None)).Outcome);
+        Assert.Equal([0, 0, 1, 0, 2], speakOrder);
+        Assert.Equal([0, 1, 2], openOrder);
+    }
+
+    [Fact]
+    public async Task RandomRoutingFailover_RemovesBrokenResourcesAndPromotesWarmNext_UntilPoolEmpty()
+    {
+        AzureSpeechResourceConfig[] resources =
+        [
+            new() { Name = "R0", Key = "k0", Region = "southeastasia" },
+            new() { Name = "R1", Key = "k1", Region = "eastasia" },
+            new() { Name = "R2", Key = "k2", Region = "eastus" },
+        ];
+
+        // Picks: ctor next=0; Utt1 cur=0, next=1; on R0 fail -> removes 0 (pool=[1,2]), promotes warm next=1, picks next=2 (index 1 in [1,2]);
+        // on R1 fail (Utt2) -> removes 1 (pool=[2]), promotes warm next=2, next=2 (only candidate).
+        var randomPicks = new Queue<int>([0, 1, 1]);
+        var speakOrder = new List<int>();
+        var openOrder = new List<int>();
+        var adaptersByResource = new Dictionary<int, FakeSynthesizerAdapter>();
+        var r0Open = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r1Open = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r2Open = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int r1Calls = 0;
+
+        using var engine = new AzureSpeechEngine(
+            resources,
+            resourceIndex =>
+            {
+                FakeSynthesizerAdapter? adapter = null;
+                adapter = new FakeSynthesizerAdapter(
+                    onOpenConnection: () =>
+                    {
+                        lock (openOrder)
                         {
-                            backup2IdleReconnect.TrySetResult();
+                            openOrder.Add(resourceIndex);
                         }
+
+                        adapter!.RaiseConnected();
+                        if (resourceIndex == 0) r0Open.TrySetResult();
+                        else if (resourceIndex == 1) r1Open.TrySetResult();
+                        else if (resourceIndex == 2) r2Open.TrySetResult();
                     },
                     onSpeak: _ =>
                     {
@@ -867,7 +911,7 @@ public sealed class AzureSpeechEngineTests
 
                         return resourceIndex switch
                         {
-                            // Primary fails with QuotaExceeded -> fails over immediately to Backup-1.
+                            // R0 fails with QuotaExceeded -> removed, promotes pre-warmed R1.
                             0 => Task.FromResult(new SynthesizerCallResult(
                                 Completed: false,
                                 Canceled: true,
@@ -875,8 +919,8 @@ public sealed class AzureSpeechEngineTests
                                 CancellationReason: CancellationReason.Error,
                                 ErrorCode: CancellationErrorCode.Forbidden,
                                 ErrorDetails: "Out of call volume quota")),
-                            // Backup-1 succeeds on first call, then fails with 403 on second call -> fails over to Backup-2.
-                            1 => Interlocked.Increment(ref backup1Calls) == 1
+                            // R1 succeeds on first call, fails with 403 on second call -> removed, promotes pre-warmed R2.
+                            1 => Interlocked.Increment(ref r1Calls) == 1
                                 ? Task.FromResult(new SynthesizerCallResult(Completed: true, Canceled: false, CancellationSummary: null))
                                 : Task.FromResult(new SynthesizerCallResult(
                                     Completed: false,
@@ -885,7 +929,7 @@ public sealed class AzureSpeechEngineTests
                                     CancellationReason: CancellationReason.Error,
                                     ErrorCode: CancellationErrorCode.AuthenticationFailure,
                                     ErrorDetails: "WebSocket upgrade failed: Authentication error (403).")),
-                            // Backup-2 succeeds on first call, then fails with 429 on second call (all exhausted).
+                            // R2 succeeds on first call, fails with 429 on second call -> removed, pool empty (0/3).
                             _ => speakOrder.Count(i => i == 2) == 1
                                 ? Task.FromResult(new SynthesizerCallResult(Completed: true, Canceled: false, CancellationSummary: null))
                                 : Task.FromResult(new SynthesizerCallResult(
@@ -901,40 +945,38 @@ public sealed class AzureSpeechEngineTests
                 return adapter;
             },
             NullAppLogger.Instance,
+            nextRandomIndex: _ => randomPicks.Count > 0 ? randomPicks.Dequeue() : 0,
             idleReconnectBaseDelay: TimeSpan.FromMilliseconds(15));
 
-        // Preconnect only warms Primary (index 0), never standby backups.
         engine.Preconnect();
-        await primaryOpen.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        adaptersByResource[0].RaiseConnected();
-        Assert.Equal([0], openOrder);
-        Assert.Null(engine.ActiveFallbackResourceName);
+        await r0Open.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(3, engine.AvailableResourceCount);
 
-        // 1. Utterance #1: Primary hits Forbidden -> same-call failover to Backup-1 -> succeeds!
+        // 1. Utterance #1: BeginUtterance promotes R0 and warms R1; R0 hits Forbidden -> removed (2/3), retries on warm R1 -> succeeds!
+        engine.BeginUtterance();
+        await r1Open.Task.WaitAsync(TimeSpan.FromSeconds(5));
         SpeechChunkResult r1 = await engine.SpeakSsmlAsync("<speak>1</speak>", CancellationToken.None);
         Assert.Equal(SpeechSynthesisOutcome.Completed, r1.Outcome);
         Assert.Equal([0, 1], speakOrder);
         Assert.True(adaptersByResource[0].Disposed);
-        Assert.Equal("Backup-1", engine.ActiveFallbackResourceName);
+        Assert.Equal(2, engine.AvailableResourceCount);
+        // Failover also started warming R2 in background.
+        await r2Open.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-        // 2. Utterance #2: stays on Backup-1 (one-way, never retries Primary), Backup-1 hits 403 -> fails over to Backup-2 -> succeeds!
+        // 2. Chunk 2 / Utterance #2 on R1 (without BeginUtterance rotating away): R1 hits 403 -> removed (1/3), retries on warm R2 -> succeeds!
         SpeechChunkResult r2 = await engine.SpeakSsmlAsync("<speak>2</speak>", CancellationToken.None);
         Assert.Equal(SpeechSynthesisOutcome.Completed, r2.Outcome);
         Assert.Equal([0, 1, 1, 2], speakOrder);
         Assert.True(adaptersByResource[1].Disposed);
-        Assert.Equal("Backup-2", engine.ActiveFallbackResourceName);
+        Assert.Equal(1, engine.AvailableResourceCount);
 
-        // Idle disconnect on active Backup-2 triggers background reconnect on Backup-2 (not Primary).
-        adaptersByResource[2].RaiseConnected();
-        adaptersByResource[2].RaiseDisconnected();
-        await backup2IdleReconnect.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        adaptersByResource[2].RaiseConnected();
-        Assert.Contains(2, openOrder);
-
-        // 3. Utterance #3: final resource Backup-2 hits 429 -> returns RateOrQuotaLimited and suppresses background reconnect.
+        // 3. Utterance #3: last candidate R2 hits 429 -> removed (0/3), returns RateOrQuotaLimited, disposes R2, suppresses all preconnect.
+        engine.BeginUtterance();
         SpeechChunkResult r3 = await engine.SpeakSsmlAsync("<speak>3</speak>", CancellationToken.None);
         Assert.Equal(SpeechSynthesisOutcome.RateOrQuotaLimited, r3.Outcome);
-        Assert.Equal("Backup-2", engine.ActiveFallbackResourceName);
+        Assert.Equal(0, engine.AvailableResourceCount);
+        Assert.Equal(0, engine.ActiveSlotCount);
+        Assert.True(adaptersByResource[2].Disposed);
 
         int openCountBeforePreconnect = openOrder.Count;
         engine.Preconnect();
@@ -943,15 +985,16 @@ public sealed class AzureSpeechEngineTests
     }
 
     [Fact]
-    public async Task MultiResourceFailover_TransientFailureOnPrimary_DoesNotFailOverToBackup()
+    public async Task RandomRoutingFailover_TransientFailure_DoesNotRemoveResourceOrFailOver()
     {
         AzureSpeechResourceConfig[] resources =
         [
-            new() { Name = "Primary", Key = "k1", Region = "southeastasia" },
-            new() { Name = "Backup", Key = "k2", Region = "eastasia" },
+            new() { Name = "R0", Key = "k0", Region = "southeastasia" },
+            new() { Name = "R1", Key = "k1", Region = "eastasia" },
         ];
 
         var calledIndices = new List<int>();
+        var randomPicks = new Queue<int>([0, 1]);
 
         using var engine = new AzureSpeechEngine(
             resources,
@@ -967,26 +1010,29 @@ public sealed class AzureSpeechEngineTests
                         ErrorCode: CancellationErrorCode.ServiceTimeout,
                         ErrorDetails: "Timeout while synthesizing."));
                 }),
-            NullAppLogger.Instance);
+            NullAppLogger.Instance,
+            nextRandomIndex: _ => randomPicks.Count > 0 ? randomPicks.Dequeue() : 0);
 
+        engine.BeginUtterance();
         SpeechChunkResult result = await engine.SpeakSsmlAsync("<speak>hi</speak>", CancellationToken.None);
 
         Assert.Equal(SpeechSynthesisOutcome.Failed, result.Outcome);
         Assert.Equal([0], calledIndices);
-        Assert.Null(engine.ActiveFallbackResourceName);
+        Assert.Equal(2, engine.AvailableResourceCount);
     }
 
     [Fact]
-    public async Task MultiResourceFailover_StopRequestedDuringFailedAdapterDisposal_AbortsFailoverWithoutStartingBackup()
+    public async Task RandomRoutingFailover_StopRequestedDuringFailedAdapterDisposal_AbortsFailoverWithoutStartingNext()
     {
         AzureSpeechResourceConfig[] resources =
         [
-            new() { Name = "Primary", Key = "k1", Region = "southeastasia" },
-            new() { Name = "Backup", Key = "k2", Region = "eastasia" },
+            new() { Name = "R0", Key = "k0", Region = "southeastasia" },
+            new() { Name = "R1", Key = "k1", Region = "eastasia" },
         ];
 
         var calledIndices = new List<int>();
-        var backupPreconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r1Preconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var randomPicks = new Queue<int>([0, 1]);
         AzureSpeechEngine? engine = null;
 
         engine = new AzureSpeechEngine(
@@ -996,7 +1042,7 @@ public sealed class AzureSpeechEngineTests
                 {
                     if (resourceIndex == 1)
                     {
-                        backupPreconnected.TrySetResult();
+                        r1Preconnected.TrySetResult();
                     }
                 },
                 onSpeak: _ =>
@@ -1012,40 +1058,43 @@ public sealed class AzureSpeechEngineTests
                 },
                 onDispose: () =>
                 {
-                    // Simulate StopAsync() arriving while the failed Primary adapter is being disposed before Backup starts.
+                    // Simulate StopAsync() arriving while failed R0 adapter is being disposed before R1 starts.
                     if (resourceIndex == 0)
                     {
                         engine!.StopAsync().GetAwaiter().GetResult();
                     }
                 }),
-            NullAppLogger.Instance);
+            NullAppLogger.Instance,
+            nextRandomIndex: _ => randomPicks.Count > 0 ? randomPicks.Dequeue() : 0);
 
         using (engine)
         {
+            engine.BeginUtterance();
             SpeechChunkResult result = await engine.SpeakSsmlAsync("<speak>hi</speak>", CancellationToken.None);
 
             Assert.Equal(SpeechSynthesisOutcome.CanceledByUser, result.Outcome);
             Assert.Equal([0], calledIndices);
-            Assert.Equal("Backup", engine.ActiveFallbackResourceName);
+            Assert.Equal(1, engine.AvailableResourceCount);
 
-            // Background reconnect must NOT be suppressed because Backup was never exhausted.
+            // R1 remains healthy in candidate pool and can still preconnect.
             engine.Preconnect();
-            await backupPreconnected.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await r1Preconnected.Task.WaitAsync(TimeSpan.FromSeconds(5));
         }
     }
 
     [Fact]
-    public async Task MultiResourceFailover_TokenCanceledDuringNonTransientFailure_ReturnsCanceledWithoutSuppressingReconnect()
+    public async Task RandomRoutingFailover_TokenCanceledDuringNonTransientFailure_ReturnsCanceledWithoutRemovingResource()
     {
         AzureSpeechResourceConfig[] resources =
         [
-            new() { Name = "Primary", Key = "k1", Region = "southeastasia" },
-            new() { Name = "Backup", Key = "k2", Region = "eastasia" },
+            new() { Name = "R0", Key = "k0", Region = "southeastasia" },
+            new() { Name = "R1", Key = "k1", Region = "eastasia" },
         ];
 
         using var cts = new CancellationTokenSource();
         var openCount = 0;
         var openSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var randomPicks = new Queue<int>([0, 0]);
 
         using var engine = new AzureSpeechEngine(
             resources,
@@ -1057,7 +1106,7 @@ public sealed class AzureSpeechEngineTests
                 },
                 onSpeak: _ =>
                 {
-                    // Cancel token concurrently as Primary reports a non-canceled error payload.
+                    // Cancel token concurrently as R0 reports a non-canceled error payload.
                     cts.Cancel();
                     return Task.FromResult(new SynthesizerCallResult(
                         Completed: false,
@@ -1067,17 +1116,294 @@ public sealed class AzureSpeechEngineTests
                         ErrorCode: CancellationErrorCode.Forbidden,
                         ErrorDetails: "Out of call volume quota"));
                 }),
-            NullAppLogger.Instance);
+            NullAppLogger.Instance,
+            nextRandomIndex: _ => randomPicks.Count > 0 ? randomPicks.Dequeue() : 0);
 
+        engine.BeginUtterance();
         SpeechChunkResult result = await engine.SpeakSsmlAsync("<speak>hi</speak>", cts.Token);
 
         Assert.Equal(SpeechSynthesisOutcome.CanceledByUser, result.Outcome);
-        Assert.Null(engine.ActiveFallbackResourceName);
+        Assert.Equal(2, engine.AvailableResourceCount);
 
-        // Suppression must not have been latched on cancellation.
         engine.Preconnect();
         await openSignal.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal(1, Volatile.Read(ref openCount));
+        Assert.True(Volatile.Read(ref openCount) >= 1);
+    }
+
+    [Fact]
+    public async Task EvictionDuringBlockedOpen_GatesReplacementPreconnectSoLiveAdaptersNeverExceedTwo_AndDrainsPendingDisposals()
+    {
+        AzureSpeechResourceConfig[] resources =
+        [
+            new() { Name = "R0", Key = "k0", Region = "southeastasia" },
+            new() { Name = "R1", Key = "k1", Region = "eastasia" },
+            new() { Name = "R2", Key = "k2", Region = "japaneast" },
+        ];
+
+        // ctor next=0 -> Utt1 (cur=0, next=1) -> Utt2 (cur=1, next=2: evicts R0 while R0 is blocked in OpenConnection)
+        var randomPicks = new Queue<int>([0, 1, 2]);
+        int liveAdapters = 0;
+        int maxLiveAdapters = 0;
+        int r0OpenCount = 0;
+        var r0InitialOpen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r0BlockedOpenEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseR0BlockedOpen = new ManualResetEventSlim(false);
+        var r1Open = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r2Open = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        FakeSynthesizerAdapter? r0Adapter = null;
+
+        void RecordCreated()
+        {
+            int current = Interlocked.Increment(ref liveAdapters);
+            while (true)
+            {
+                int observed = Volatile.Read(ref maxLiveAdapters);
+                if (current <= observed || Interlocked.CompareExchange(ref maxLiveAdapters, current, observed) == observed)
+                {
+                    break;
+                }
+            }
+        }
+
+        using var engine = new AzureSpeechEngine(
+            resources,
+            resourceIndex =>
+            {
+                RecordCreated();
+                FakeSynthesizerAdapter? adapter = null;
+                adapter = new FakeSynthesizerAdapter(
+                    onOpenConnection: () =>
+                    {
+                        if (resourceIndex == 0)
+                        {
+                            int n = Interlocked.Increment(ref r0OpenCount);
+                            if (n == 1)
+                            {
+                                adapter!.RaiseConnected();
+                                r0InitialOpen.TrySetResult();
+                            }
+                            else
+                            {
+                                r0BlockedOpenEntered.TrySetResult();
+                                releaseR0BlockedOpen.Wait(TimeSpan.FromSeconds(5));
+                            }
+                        }
+                        else if (resourceIndex == 1)
+                        {
+                            adapter!.RaiseConnected();
+                            r1Open.TrySetResult();
+                        }
+                        else if (resourceIndex == 2)
+                        {
+                            adapter!.RaiseConnected();
+                            r2Open.TrySetResult();
+                        }
+                    },
+                    onDispose: () => Interlocked.Decrement(ref liveAdapters));
+
+                if (resourceIndex == 0)
+                {
+                    r0Adapter = adapter;
+                }
+
+                return adapter;
+            },
+            NullAppLogger.Instance,
+            nextRandomIndex: _ => randomPicks.Count > 0 ? randomPicks.Dequeue() : 0,
+            idleReconnectBaseDelay: TimeSpan.FromMilliseconds(10));
+
+        // 1. Warm R0, then Utt1 keeps R0 and warms R1 (2 live adapters).
+        engine.Preconnect();
+        await r0InitialOpen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        engine.BeginUtterance();
+        await r1Open.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(2, Volatile.Read(ref liveAdapters));
+
+        // 2. Trigger an idle disconnect on R0 so R0 enters a blocked OpenConnection().
+        r0Adapter!.RaiseDisconnected();
+        await r0BlockedOpenEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // 3. Utt2 promotes R1, picks next=R2, and evicts R0.
+        //    BeginUtterance must NOT block on R0, R0 disposal must be tracked, and R2 must NOT create/open yet.
+        engine.BeginUtterance();
+        Assert.Equal(1, engine.PendingSlotDisposalCount);
+        await Task.Delay(60);
+        Assert.False(r2Open.Task.IsCompleted);
+        Assert.Equal(2, Volatile.Read(ref liveAdapters));
+
+        // 4. Release R0's blocked OpenConnection -> R0 disposes -> PendingSlotDisposalCount drains to 0 -> R2 opens.
+        releaseR0BlockedOpen.Set();
+        await r2Open.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(0, engine.PendingSlotDisposalCount);
+        Assert.True(r0Adapter.Disposed);
+        Assert.Equal(2, Volatile.Read(ref maxLiveAdapters));
+        Assert.Equal(2, Volatile.Read(ref liveAdapters));
+    }
+
+    [Fact]
+    public async Task Failover_DisposesFailedAdapterBeforeOpeningReplacementNext_SoLiveAdaptersNeverExceedTwo()
+    {
+        AzureSpeechResourceConfig[] resources =
+        [
+            new() { Name = "R0", Key = "k0", Region = "southeastasia" },
+            new() { Name = "R1", Key = "k1", Region = "eastasia" },
+            new() { Name = "R2", Key = "k2", Region = "japaneast" },
+        ];
+
+        // ctor next=0 -> Utt1 (cur=0, next=1) -> R0 fails (pool=[1,2], promotes cur=1, picks next=2)
+        var randomPicks = new Queue<int>([0, 1, 1]);
+        int liveAdapters = 0;
+        int maxLiveAdapters = 0;
+        var r0Open = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r1Open = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r2Open = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        void RecordCreated()
+        {
+            int current = Interlocked.Increment(ref liveAdapters);
+            while (true)
+            {
+                int observed = Volatile.Read(ref maxLiveAdapters);
+                if (current <= observed || Interlocked.CompareExchange(ref maxLiveAdapters, current, observed) == observed)
+                {
+                    break;
+                }
+            }
+        }
+
+        using var engine = new AzureSpeechEngine(
+            resources,
+            resourceIndex =>
+            {
+                RecordCreated();
+                FakeSynthesizerAdapter? adapter = null;
+                adapter = new FakeSynthesizerAdapter(
+                    onOpenConnection: () =>
+                    {
+                        adapter!.RaiseConnected();
+                        if (resourceIndex == 0) r0Open.TrySetResult();
+                        else if (resourceIndex == 1) r1Open.TrySetResult();
+                        else if (resourceIndex == 2) r2Open.TrySetResult();
+                    },
+                    onSpeak: _ => resourceIndex == 0
+                        ? Task.FromResult(new SynthesizerCallResult(
+                            Completed: false,
+                            Canceled: true,
+                            CancellationSummary: "Quota exceeded",
+                            CancellationReason: CancellationReason.Error,
+                            ErrorCode: CancellationErrorCode.Forbidden,
+                            ErrorDetails: "Out of call volume quota"))
+                        : Task.FromResult(new SynthesizerCallResult(Completed: true, Canceled: false, CancellationSummary: null)),
+                    onDispose: () =>
+                    {
+                        if (resourceIndex == 0)
+                        {
+                            // Slow down disposal of failed R0 to catch any premature opening of R2.
+                            Thread.Sleep(50);
+                        }
+
+                        Interlocked.Decrement(ref liveAdapters);
+                    });
+                return adapter;
+            },
+            NullAppLogger.Instance,
+            nextRandomIndex: _ => randomPicks.Count > 0 ? randomPicks.Dequeue() : 0);
+
+        engine.Preconnect();
+        await r0Open.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        engine.BeginUtterance();
+        await r1Open.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        SpeechChunkResult result = await engine.SpeakSsmlAsync("<speak>failover</speak>", CancellationToken.None);
+        Assert.Equal(SpeechSynthesisOutcome.Completed, result.Outcome);
+
+        await r2Open.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, engine.PendingSlotDisposalCount);
+        Assert.Equal(2, Volatile.Read(ref maxLiveAdapters));
+        Assert.Equal(2, Volatile.Read(ref liveAdapters));
+    }
+
+    [Fact]
+    public async Task EvictionDuringFastOpenCompletion_Repeatedly_NeverLeaksPendingSlotDisposals()
+    {
+        AzureSpeechResourceConfig[] resources =
+        [
+            new() { Name = "R0", Key = "k0", Region = "southeastasia" },
+            new() { Name = "R1", Key = "k1", Region = "eastasia" },
+            new() { Name = "R2", Key = "k2", Region = "japaneast" },
+        ];
+
+        for (int iteration = 0; iteration < 25; iteration++)
+        {
+            var randomPicks = new Queue<int>([0, 1, 2]);
+            var r0ReopenEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseR0Reopen = new ManualResetEventSlim(false);
+            var r0InitialOpen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var r1Open = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var r2Open = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int r0Opens = 0;
+            FakeSynthesizerAdapter? r0Adapter = null;
+
+            using var engine = new AzureSpeechEngine(
+                resources,
+                resourceIndex =>
+                {
+                    FakeSynthesizerAdapter? adapter = null;
+                    adapter = new FakeSynthesizerAdapter(
+                        onOpenConnection: () =>
+                        {
+                            if (resourceIndex == 0)
+                            {
+                                if (Interlocked.Increment(ref r0Opens) == 1)
+                                {
+                                    adapter!.RaiseConnected();
+                                    r0InitialOpen.TrySetResult();
+                                }
+                                else
+                                {
+                                    r0ReopenEntered.TrySetResult();
+                                    releaseR0Reopen.Wait(TimeSpan.FromSeconds(5));
+                                }
+                            }
+                            else if (resourceIndex == 1)
+                            {
+                                adapter!.RaiseConnected();
+                                r1Open.TrySetResult();
+                            }
+                            else
+                            {
+                                adapter!.RaiseConnected();
+                                r2Open.TrySetResult();
+                            }
+                        });
+                    if (resourceIndex == 0)
+                    {
+                        r0Adapter = adapter;
+                    }
+
+                    return adapter;
+                },
+                NullAppLogger.Instance,
+                nextRandomIndex: _ => randomPicks.Count > 0 ? randomPicks.Dequeue() : 0,
+                idleReconnectBaseDelay: TimeSpan.FromMilliseconds(5));
+
+            engine.Preconnect();
+            await r0InitialOpen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            engine.BeginUtterance();
+            await r1Open.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            r0Adapter!.RaiseDisconnected();
+            await r0ReopenEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // Release concurrently as BeginUtterance evicts R0 to stress the async registration vs completion race.
+            Task releaseTask = Task.Run(() => releaseR0Reopen.Set());
+            engine.BeginUtterance();
+            await releaseTask;
+            await r2Open.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal(0, engine.PendingSlotDisposalCount);
+        }
     }
 
     [Fact]
@@ -1087,8 +1413,8 @@ public sealed class AzureSpeechEngineTests
         {
             Resources =
             [
-                new AzureSpeechResourceConfig { Name = "Primary", Key = "dummy-local-key", Region = "southeastasia" },
-                new AzureSpeechResourceConfig { Name = "Backup", Key = "dummy-backup-key", Region = "eastasia" },
+                new AzureSpeechResourceConfig { Name = "SoutheastAsia", Key = "dummy-local-key", Region = "southeastasia" },
+                new AzureSpeechResourceConfig { Name = "EastAsia", Key = "dummy-backup-key", Region = "eastasia" },
             ],
             VoiceName = AppConfig.DefaultVoiceName,
         };
@@ -1099,7 +1425,8 @@ public sealed class AzureSpeechEngineTests
 
         SpeechChunkResult result = await engine.SpeakSsmlAsync("<speak/>", cts.Token);
         Assert.Equal(SpeechSynthesisOutcome.CanceledByUser, result.Outcome);
-        Assert.Null(engine.ActiveFallbackResourceName);
+        Assert.Equal(2, engine.TotalResourceCount);
+        Assert.Equal(2, engine.AvailableResourceCount);
     }
 
     private sealed class FakeSynthesizerAdapter : ISpeechSynthesizerAdapter

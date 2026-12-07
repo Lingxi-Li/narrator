@@ -243,9 +243,8 @@ public sealed class NarratorApplicationContext : ApplicationContext
                 }
                 else
                 {
-                    AzureSpeechResourceConfig primary = _activeConfig.AzureSpeech.Resources[0];
                     _logger.Info(
-                        $"Narrator started. Voice='{_activeConfig.AzureSpeech.VoiceName}', PrimaryResource='{primary.Name}' ({primary.Region}), ResourceCount={_activeConfig.AzureSpeech.Resources.Count}, Hotkey='{_activeConfig.Hotkey.DisplayText}'.");
+                        $"Narrator started. Voice='{_activeConfig.AzureSpeech.VoiceName}', ResourceCount={_activeConfig.AzureSpeech.Resources.Count}, Hotkey='{_activeConfig.Hotkey.DisplayText}'.");
                 }
             }
         }
@@ -475,9 +474,8 @@ public sealed class NarratorApplicationContext : ApplicationContext
                 _coordinator.Configure(_activeConfig, _activeEngine);
                 _activeEngine.Preconnect();
 
-                AzureSpeechResourceConfig primary = _activeConfig.AzureSpeech.Resources[0];
                 _logger.Info(
-                    $"Configuration reloaded. Voice='{_activeConfig.AzureSpeech.VoiceName}', PrimaryResource='{primary.Name}' ({primary.Region}), ResourceCount={_activeConfig.AzureSpeech.Resources.Count}, Hotkey='{_activeConfig.Hotkey.DisplayText}'.");
+                    $"Configuration reloaded. Voice='{_activeConfig.AzureSpeech.VoiceName}', ResourceCount={_activeConfig.AzureSpeech.Resources.Count}, Hotkey='{_activeConfig.Hotkey.DisplayText}'.");
             }
         }
         catch (OperationCanceledException) when (_isExiting || _disposed || shutdownToken.IsCancellationRequested)
@@ -852,25 +850,25 @@ public sealed class NarratorApplicationContext : ApplicationContext
             targetIcon = _speakingTrayIcon;
             statusText = "Narrator - Speaking";
         }
-        else if (alert != SpeechAlertKind.None)
+        else if (alert != SpeechAlertKind.None || (_activeEngine is not null && _activeEngine.AvailableResourceCount == 0))
         {
             targetIcon = _errorTrayIcon;
-            statusText = alert switch
+            string poolSuffix = FormatResourcePoolSuffix(_activeEngine);
+            string alertReason = alert switch
             {
-                SpeechAlertKind.QuotaExceeded => "Narrator - Quota exceeded",
-                SpeechAlertKind.QuotaOrAccessDenied => "Narrator - Quota or access error",
-                SpeechAlertKind.AuthenticationError => "Narrator - Auth error",
-                SpeechAlertKind.RateOrQuotaLimited => "Narrator - Rate or quota limit",
-                _ => "Narrator",
+                SpeechAlertKind.QuotaExceeded => "Quota exceeded",
+                SpeechAlertKind.QuotaOrAccessDenied => "Quota or access error",
+                SpeechAlertKind.AuthenticationError => "Auth error",
+                SpeechAlertKind.RateOrQuotaLimited => "Rate or quota limit",
+                _ => "No resources available",
             };
+            statusText = $"Narrator{poolSuffix} - {alertReason}";
         }
         else
         {
             targetIcon = _trayIcon;
-            string? fallbackResource = _activeEngine?.ActiveFallbackResourceName;
-            statusText = string.IsNullOrWhiteSpace(fallbackResource)
-                ? "Narrator"
-                : $"Narrator ({fallbackResource})";
+            string poolSuffix = FormatResourcePoolSuffix(_activeEngine);
+            statusText = $"Narrator{poolSuffix}";
         }
 
         if (!ReferenceEquals(_notifyIcon.Icon, targetIcon))
@@ -884,6 +882,13 @@ public sealed class NarratorApplicationContext : ApplicationContext
     private void LogConfigErrors(string prefix, IReadOnlyList<string> errors)
     {
         _logger.Error($"{prefix}: {string.Join(" | ", errors)}");
+    }
+
+    private static string FormatResourcePoolSuffix(ISpeechEngine? engine)
+    {
+        return engine is not null && engine.TotalResourceCount > 0
+            ? $" ({engine.AvailableResourceCount}/{engine.TotalResourceCount})"
+            : string.Empty;
     }
 
     private static string TruncateTooltip(string text)

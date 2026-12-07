@@ -120,7 +120,10 @@ public sealed class PlaybackCoordinator
                 InitiateStopLocked();
                 stateToNotify = PlaybackState.Stopping;
             }
-            else if (!_admissionPaused && _config is not null && _engine is not null)
+            else if (!_admissionPaused
+                && _config is not null
+                && _engine is not null
+                && _engine.AvailableResourceCount > 0)
             {
                 shouldReadClipboard = true;
             }
@@ -153,7 +156,11 @@ public sealed class PlaybackCoordinator
 
         lock (_gate)
         {
-            if (_state != PlaybackState.Idle || _admissionPaused || _config is null || _engine is null)
+            if (_state != PlaybackState.Idle
+                || _admissionPaused
+                || _config is null
+                || _engine is null
+                || _engine.AvailableResourceCount <= 0)
             {
                 return;
             }
@@ -374,6 +381,13 @@ public sealed class PlaybackCoordinator
             {
                 return;
             }
+
+            if (engine.AvailableResourceCount <= 0)
+            {
+                return;
+            }
+
+            engine.BeginUtterance();
 
             bool completedAllChunks = true;
             bool canCache = _audioPlayer is not null;

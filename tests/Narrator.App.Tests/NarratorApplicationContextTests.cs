@@ -340,7 +340,7 @@ public sealed class NarratorApplicationContextTests
                 hotkey.RaisePressed();
                 await WaitUntilAsync(() => !context.IsSpeakingIconActive, TimeSpan.FromSeconds(5));
                 Assert.False(context.IsSpeakingIconActive);
-                Assert.Equal("Narrator", context.CurrentTooltip);
+                Assert.Equal("Narrator (1/1)", context.CurrentTooltip);
 
                 releaseSpeak.TrySetResult(SpeechSynthesisOutcome.CanceledByUser);
                 releaseStop.TrySetResult();
@@ -392,7 +392,7 @@ public sealed class NarratorApplicationContextTests
                 releaseSpeak.TrySetResult(SpeechSynthesisOutcome.Completed);
                 await WaitUntilAsync(() => context.PlaybackState == PlaybackState.Idle && !context.IsSpeakingIconActive, TimeSpan.FromSeconds(5));
                 Assert.False(context.IsSpeakingIconActive);
-                Assert.Equal("Narrator", context.CurrentTooltip);
+                Assert.Equal("Narrator (1/1)", context.CurrentTooltip);
             });
         }
         finally
@@ -473,7 +473,7 @@ public sealed class NarratorApplicationContextTests
                 await context.ReloadConfigurationAsync();
                 Assert.False(context.IsErrorIconActive);
                 Assert.False(context.IsSpeakingIconActive);
-                Assert.Equal("Narrator", context.CurrentTooltip);
+                Assert.Equal("Narrator (1/1)", context.CurrentTooltip);
             });
         }
         finally
@@ -486,11 +486,11 @@ public sealed class NarratorApplicationContextTests
     }
 
     [Theory]
-    [InlineData(SpeechSynthesisOutcome.QuotaExceeded, "Narrator - Quota exceeded")]
-    [InlineData(SpeechSynthesisOutcome.QuotaOrAccessDenied, "Narrator - Quota or access error")]
-    [InlineData(SpeechSynthesisOutcome.AuthenticationError, "Narrator - Auth error")]
-    [InlineData(SpeechSynthesisOutcome.RateOrQuotaLimited, "Narrator - Rate or quota limit")]
-    public void TrayIcon_NonTransientSpeechAlerts_TurnRedAndRecoverOnSuccessOrReload(
+    [InlineData(SpeechSynthesisOutcome.QuotaExceeded, "Narrator (0/1) - Quota exceeded")]
+    [InlineData(SpeechSynthesisOutcome.QuotaOrAccessDenied, "Narrator (0/1) - Quota or access error")]
+    [InlineData(SpeechSynthesisOutcome.AuthenticationError, "Narrator (0/1) - Auth error")]
+    [InlineData(SpeechSynthesisOutcome.RateOrQuotaLimited, "Narrator (0/1) - Rate or quota limit")]
+    public void TrayIcon_WhenCandidatePoolEmpties_TurnsRedBlocksHotkeySilentlyAndRecoversOnReload(
         SpeechSynthesisOutcome alertOutcome,
         string expectedTooltip)
     {
@@ -501,23 +501,33 @@ public sealed class NarratorApplicationContextTests
             {
                 var hotkey = new FakeGlobalHotkey();
                 var clipboard = new MutableClipboardReader("Trigger speech");
-                var outcomes = new Queue<SpeechSynthesisOutcome>();
-                outcomes.Enqueue(alertOutcome);
-                outcomes.Enqueue(SpeechSynthesisOutcome.Failed);
-                outcomes.Enqueue(SpeechSynthesisOutcome.Completed);
+                int speakCalls = 0;
 
                 using var context = new NarratorApplicationContext(
                     configPath,
                     NullAppLogger.Instance,
                     clipboard,
                     hotkey,
-                    (_, _) => new StubSpeechEngine(onSpeak: (_, _) => Task.FromResult(outcomes.Dequeue())),
+                    (cfg, _) =>
+                    {
+                        StubSpeechEngine? eng = null;
+                        eng = new StubSpeechEngine(
+                            onSpeak: (_, _) =>
+                            {
+                                Interlocked.Increment(ref speakCalls);
+                                eng!.AvailableResourceCount = 0;
+                                return Task.FromResult(alertOutcome);
+                            },
+                            totalResourceCount: cfg.Resources.Count);
+                        return eng;
+                    },
                     reloadStopTimeout: TimeSpan.FromSeconds(1),
                     exitTotalTimeout: TimeSpan.FromSeconds(1));
 
                 Assert.False(context.IsErrorIconActive);
+                Assert.Equal("Narrator (1/1)", context.CurrentTooltip);
 
-                // 1. Alert outcome -> icon turns red with specific tooltip.
+                // 1. Last resource fails with non-transient alert -> pool empties (0/1), icon turns red with specific tooltip.
                 hotkey.RaisePressed();
                 await WaitUntilAsync(
                     () => context.PlaybackState == PlaybackState.Idle
@@ -526,13 +536,16 @@ public sealed class NarratorApplicationContextTests
                     TimeSpan.FromSeconds(5));
                 Assert.True(context.IsErrorIconActive);
                 Assert.Equal(expectedTooltip, context.CurrentTooltip);
+                Assert.Equal(1, Volatile.Read(ref speakCalls));
 
-                // 2. Empty clipboard preserves red icon.
-                clipboard.Text = "   ";
+                // 2. Subsequent hotkey presses while pool is empty are silent no-ops (no green flash, no engine call).
                 hotkey.RaisePressed();
-                await Task.Delay(30);
+                await Task.Delay(50);
+                Assert.Equal(PlaybackState.Idle, context.PlaybackState);
+                Assert.False(context.IsSpeakingIconActive);
                 Assert.True(context.IsErrorIconActive);
                 Assert.Equal(expectedTooltip, context.CurrentTooltip);
+                Assert.Equal(1, Volatile.Read(ref speakCalls));
 
                 // 3. Invalid config reload preserves existing alert and red icon.
                 File.WriteAllText(configPath, "{ invalid json");
@@ -540,28 +553,15 @@ public sealed class NarratorApplicationContextTests
                 Assert.True(context.IsErrorIconActive);
                 Assert.Equal(expectedTooltip, context.CurrentTooltip);
 
-                // 4. Subsequent transient generic Failed preserves existing alert once UI callback settles.
-                clipboard.Text = "Retry transient fail";
-                hotkey.RaisePressed();
-                await WaitUntilAsync(
-                    () => outcomes.Count == 1
-                        && context.PlaybackState == PlaybackState.Idle
-                        && context.IsErrorIconActive
-                        && context.CurrentTooltip == expectedTooltip,
-                    TimeSpan.FromSeconds(5));
-                Assert.True(context.IsErrorIconActive);
-                Assert.Equal(expectedTooltip, context.CurrentTooltip);
-
-                // 5. Subsequent Completed utterance self-heals back to blue icon and idle tooltip.
-                hotkey.RaisePressed();
-                await WaitUntilAsync(
-                    () => context.PlaybackState == PlaybackState.Idle
-                        && !context.IsSpeakingIconActive
-                        && !context.IsErrorIconActive
-                        && context.CurrentTooltip == "Narrator",
-                    TimeSpan.FromSeconds(5));
+                // 4. Valid config reload refills candidate pool (1/1) and restores blue icon.
+                File.WriteAllText(
+                    configPath,
+                    """{ "azureSpeech": { "region": "southeastasia", "resources": [{ "name": "Primary", "key": "key-v2" }] } }""");
+                await context.ReloadConfigurationAsync();
                 Assert.False(context.IsErrorIconActive);
-                Assert.Equal("Narrator", context.CurrentTooltip);
+                Assert.False(context.IsSpeakingIconActive);
+                Assert.Equal("Narrator (1/1)", context.CurrentTooltip);
+                Assert.Equal(SpeechAlertKind.None, context.ActiveAlert);
             });
         }
         finally
@@ -588,7 +588,23 @@ public sealed class NarratorApplicationContextTests
                     NullAppLogger.Instance,
                     new StubClipboardReader("Hello"),
                     hotkey,
-                    (_, _) => new StubSpeechEngine(onSpeak: (_, _) => Task.FromResult(outcomes.Dequeue())),
+                    (cfg, _) =>
+                    {
+                        StubSpeechEngine? eng = null;
+                        eng = new StubSpeechEngine(
+                            onSpeak: (_, _) =>
+                            {
+                                SpeechSynthesisOutcome next = outcomes.Dequeue();
+                                if (next == SpeechSynthesisOutcome.QuotaExceeded)
+                                {
+                                    eng!.AvailableResourceCount = 0;
+                                }
+
+                                return Task.FromResult(next);
+                            },
+                            totalResourceCount: cfg.Resources.Count);
+                        return eng;
+                    },
                     reloadStopTimeout: TimeSpan.FromSeconds(1),
                     exitTotalTimeout: TimeSpan.FromSeconds(1));
 
@@ -599,25 +615,25 @@ public sealed class NarratorApplicationContextTests
                         && context.PlaybackState == PlaybackState.Idle
                         && !context.IsSpeakingIconActive
                         && !context.IsErrorIconActive
-                        && context.CurrentTooltip == "Narrator",
+                        && context.CurrentTooltip == "Narrator (1/1)",
                     TimeSpan.FromSeconds(5));
                 Assert.False(context.IsErrorIconActive);
-                Assert.Equal("Narrator", context.CurrentTooltip);
+                Assert.Equal("Narrator (1/1)", context.CurrentTooltip);
 
-                // 2. Quota failure turns icon red.
+                // 2. Quota failure empties pool and turns icon red.
                 hotkey.RaisePressed();
                 await WaitUntilAsync(
                     () => context.PlaybackState == PlaybackState.Idle
                         && context.IsErrorIconActive
-                        && context.CurrentTooltip == "Narrator - Quota exceeded",
+                        && context.CurrentTooltip == "Narrator (0/1) - Quota exceeded",
                     TimeSpan.FromSeconds(5));
                 Assert.True(context.IsErrorIconActive);
-                Assert.Equal("Narrator - Quota exceeded", context.CurrentTooltip);
+                Assert.Equal("Narrator (0/1) - Quota exceeded", context.CurrentTooltip);
 
-                // 3. Committed config reload clears red alert back to blue.
+                // 3. Committed config reload refills pool and clears red alert back to blue.
                 await context.ReloadConfigurationAsync();
                 Assert.False(context.IsErrorIconActive);
-                Assert.Equal("Narrator", context.CurrentTooltip);
+                Assert.Equal("Narrator (1/1)", context.CurrentTooltip);
                 Assert.Equal(SpeechAlertKind.None, context.ActiveAlert);
             });
         }
@@ -667,7 +683,7 @@ public sealed class NarratorApplicationContextTests
                     () => Volatile.Read(ref engineCalls) == 1
                         && context.PlaybackState == PlaybackState.Idle
                         && !context.IsSpeakingIconActive
-                        && context.CurrentTooltip == "Narrator",
+                        && context.CurrentTooltip == "Narrator (1/1)",
                     TimeSpan.FromSeconds(5));
 
                 // 2. Second trigger replays cached audio locally, switching tray icon green then back to blue.
@@ -683,7 +699,7 @@ public sealed class NarratorApplicationContextTests
                 await WaitUntilAsync(
                     () => context.PlaybackState == PlaybackState.Idle
                         && !context.IsSpeakingIconActive
-                        && context.CurrentTooltip == "Narrator",
+                        && context.CurrentTooltip == "Narrator (1/1)",
                     TimeSpan.FromSeconds(5));
 
                 Assert.Equal(1, Volatile.Read(ref engineCalls));
@@ -696,9 +712,22 @@ public sealed class NarratorApplicationContextTests
     }
 
     [Fact]
-    public void TrayTooltip_ShowsFallbackResourceOnlyAfterFailover_AndResetsOnReload()
+    public void TrayTooltip_AlwaysShowsRemainingResourceRatio_AndResetsOnReload()
     {
-        string configPath = WriteTempConfig("key-v1");
+        string configPath = Path.Combine(Path.GetTempPath(), $"narrator-test-{Guid.NewGuid():N}.json");
+        File.WriteAllText(
+            configPath,
+            """
+            {
+              "azureSpeech": {
+                "region": "southeastasia",
+                "resources": [
+                  { "name": "R1", "key": "key-1" },
+                  { "name": "R2", "key": "key-2", "region": "eastasia" }
+                ]
+              }
+            }
+            """);
         try
         {
             RunOnWinFormsStaThread(async () =>
@@ -709,43 +738,65 @@ public sealed class NarratorApplicationContextTests
                 using var context = new NarratorApplicationContext(
                     configPath,
                     NullAppLogger.Instance,
-                    new StubClipboardReader("Failover tooltip test"),
+                    new StubClipboardReader("Pool tooltip test"),
                     hotkey,
-                    (_, _) =>
+                    (cfg, _) =>
                     {
                         int n = Interlocked.Increment(ref factoryCalls);
                         StubSpeechEngine? eng = null;
+                        int speakStep = 0;
                         eng = new StubSpeechEngine(
                             onSpeak: (_, _) =>
                             {
                                 if (n == 1)
                                 {
-                                    eng!.ActiveFallbackResourceName = "Backup-EastAsia";
+                                    int step = Interlocked.Increment(ref speakStep);
+                                    if (step == 1)
+                                    {
+                                        // First resource removed, failover to second succeeds -> 1/2 remaining.
+                                        eng!.AvailableResourceCount = 1;
+                                        return Task.FromResult(SpeechSynthesisOutcome.Completed);
+                                    }
+
+                                    // Final resource removed -> 0/2 remaining + red alert.
+                                    eng!.AvailableResourceCount = 0;
+                                    return Task.FromResult(SpeechSynthesisOutcome.QuotaExceeded);
                                 }
 
                                 return Task.FromResult(SpeechSynthesisOutcome.Completed);
-                            });
+                            },
+                            totalResourceCount: cfg.Resources.Count);
                         return eng;
                     },
                     reloadStopTimeout: TimeSpan.FromSeconds(1),
                     exitTotalTimeout: TimeSpan.FromSeconds(1));
 
-                // 1. Before any failover -> plain "Narrator" tooltip (no resource suffix).
-                Assert.Equal("Narrator", context.CurrentTooltip);
+                // 1. Healthy startup -> "Narrator (2/2)".
+                Assert.Equal("Narrator (2/2)", context.CurrentTooltip);
 
-                // 2. After failover -> idle tooltip displays active fallback resource name.
+                // 2. After one resource is removed -> idle tooltip updates to "Narrator (1/2)" (blue).
                 hotkey.RaisePressed();
                 await WaitUntilAsync(
                     () => context.PlaybackState == PlaybackState.Idle
                         && !context.IsSpeakingIconActive
-                        && context.CurrentTooltip == "Narrator (Backup-EastAsia)",
+                        && context.CurrentTooltip == "Narrator (1/2)",
                     TimeSpan.FromSeconds(5));
                 Assert.False(context.IsErrorIconActive);
-                Assert.Equal("Narrator (Backup-EastAsia)", context.CurrentTooltip);
+                Assert.Equal("Narrator (1/2)", context.CurrentTooltip);
 
-                // 3. Reloading configuration recreates engine starting from primary -> tooltip resets to "Narrator".
+                // 3. After final resource is removed -> red icon + "Narrator (0/2) - Quota exceeded".
+                hotkey.RaisePressed();
+                await WaitUntilAsync(
+                    () => context.PlaybackState == PlaybackState.Idle
+                        && context.IsErrorIconActive
+                        && context.CurrentTooltip == "Narrator (0/2) - Quota exceeded",
+                    TimeSpan.FromSeconds(5));
+                Assert.True(context.IsErrorIconActive);
+
+                // 4. Reloading configuration refills pool -> tooltip resets to "Narrator (2/2)" (blue).
                 await context.ReloadConfigurationAsync();
-                Assert.Equal("Narrator", context.CurrentTooltip);
+                Assert.False(context.IsErrorIconActive);
+                Assert.Equal("Narrator (2/2)", context.CurrentTooltip);
             });
         }
         finally
@@ -792,13 +843,15 @@ public sealed class NarratorApplicationContextTests
                     NullAppLogger.Instance,
                     new StubClipboardReader("Blocked while checking"),
                     hotkey,
-                    (_, _) =>
+                    (cfg, _) =>
                     {
-                        var eng = new StubSpeechEngine(onSpeak: (_, _) =>
-                        {
-                            Interlocked.Increment(ref speakCalls);
-                            return Task.FromResult(SpeechSynthesisOutcome.Completed);
-                        });
+                        var eng = new StubSpeechEngine(
+                            onSpeak: (_, _) =>
+                            {
+                                Interlocked.Increment(ref speakCalls);
+                                return Task.FromResult(SpeechSynthesisOutcome.Completed);
+                            },
+                            totalResourceCount: cfg.Resources.Count);
                         createdEngines.Add(eng);
                         return eng;
                     },
@@ -837,7 +890,7 @@ public sealed class NarratorApplicationContextTests
 
                 Assert.False(context.IsCheckingIconActive);
                 Assert.False(context.IsErrorIconActive);
-                Assert.Equal("Narrator", context.CurrentTooltip);
+                Assert.Equal("Narrator (2/2)", context.CurrentTooltip);
                 Assert.True(hotkey.IsRegistered);
                 Assert.True(context.IsReloadMenuEnabled);
                 Assert.Equal(1, createdEngines[0].PreconnectCalls);
@@ -1064,7 +1117,7 @@ public sealed class NarratorApplicationContextTests
 
                 Assert.Single(createdEngines);
                 Assert.True(hotkey.IsRegistered);
-                Assert.Equal("Narrator", context.CurrentTooltip);
+                Assert.Equal("Narrator (1/1)", context.CurrentTooltip);
 
                 File.WriteAllText(
                     configPath,
@@ -1172,7 +1225,7 @@ public sealed class NarratorApplicationContextTests
 
                 Assert.False(context.IsCheckingIconActive);
                 Assert.False(context.IsErrorIconActive);
-                Assert.Equal("Narrator", context.CurrentTooltip);
+                Assert.Equal("Narrator (1/1)", context.CurrentTooltip);
                 Assert.True(context.IsReloadMenuEnabled);
                 Assert.Same(createdEngines[1], context.ActiveEngine);
                 Assert.True(createdEngines[0].Disposed);
@@ -1397,28 +1450,37 @@ public sealed class NarratorApplicationContextTests
 
         public StubSpeechEngine(
             Func<string, CancellationToken, Task<SpeechSynthesisOutcome>>? onSpeak = null,
-            Func<Task>? onStop = null)
+            Func<Task>? onStop = null,
+            int totalResourceCount = 1)
             : this(
                 onSpeak is null
                     ? null
                     : async (ssml, ct) => new SpeechChunkResult(await onSpeak(ssml, ct).ConfigureAwait(false)),
-                onStop)
+                onStop,
+                totalResourceCount)
         {
         }
 
         public StubSpeechEngine(
             Func<string, CancellationToken, Task<SpeechChunkResult>>? onSpeakChunk,
-            Func<Task>? onStop = null)
+            Func<Task>? onStop = null,
+            int totalResourceCount = 1)
         {
             _onSpeak = onSpeakChunk ?? ((_, _) => Task.FromResult(new SpeechChunkResult(SpeechSynthesisOutcome.Completed)));
             _onStop = onStop ?? (() => Task.CompletedTask);
+            TotalResourceCount = totalResourceCount;
+            AvailableResourceCount = totalResourceCount;
         }
 
         public bool Disposed { get; private set; }
         public int PreconnectCalls { get; private set; }
-        public string? ActiveFallbackResourceName { get; set; }
+        public int BeginUtteranceCalls { get; private set; }
+        public int TotalResourceCount { get; set; }
+        public int AvailableResourceCount { get; set; }
 
         public void Preconnect() => PreconnectCalls++;
+
+        public void BeginUtterance() => BeginUtteranceCalls++;
 
         public Task<SpeechChunkResult> SpeakSsmlAsync(string ssml, CancellationToken cancellationToken)
             => _onSpeak(ssml, cancellationToken);

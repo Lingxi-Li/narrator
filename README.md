@@ -33,10 +33,11 @@ dotnet build Narrator.sln -c Release
 
 ## Configuration Reference
 
-- `azureSpeech.resources`: Required ordered array of Azure AI Speech resources (highest priority first; never committed because `config.json` is excluded via `.gitignore`).
+- `azureSpeech.resources`: Required non-empty array of candidate Azure AI Speech resources (never committed because `config.json` is excluded via `.gitignore`).
   Each entry requires `name` and `key`, with an optional `region` overriding `azureSpeech.region`.
   On startup and **Reload configuration**, Narrator checks each configured resource in order with a zero-billable-character SSML probe while displaying a yellow tray icon (retrying transient network errors up to 3 attempts); if any resource is unavailable, checking stops at that resource, the tray icon turns red, and an error dialog exits Narrator on confirmation.
-  During playback, when the active resource hits a non-transient error (quota, 403, 401, or 429), Narrator automatically fails over one-way to the next candidate until restart or **Reload configuration**.
+  During playback, Narrator selects a candidate resource at random for each utterance while maintaining at most two pre-connected sockets (the current resource and the pre-selected next resource), and always displays remaining availability in the idle tray tooltip (`Narrator (<available>/<total>)`).
+  If a resource hits a non-transient error (quota, 403, 401, or 429), it is removed from the candidate pool and retried automatically; when the candidate pool becomes empty, the tray icon turns red and hotkey presses become silent no-ops until restart or **Reload configuration**.
 - `azureSpeech.region`: Default Azure Speech region identifier (for example, `southeastasia`); optional if every entry in `azureSpeech.resources` specifies its own `region`.
 - `azureSpeech.voiceName`: Optional neural voice name (defaults to `zh-CN-XiaoxiaoMultilingualNeural`).
 - `hotkey`: Optional global hotkey chord requiring at least one modifier (defaults to `Ctrl+Shift+;`).

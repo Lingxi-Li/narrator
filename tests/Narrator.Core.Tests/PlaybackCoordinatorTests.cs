@@ -783,6 +783,77 @@ public sealed class PlaybackCoordinatorTests
         Assert.Equal(4, engine.ReceivedSsml.Count);
     }
 
+    [Fact]
+    public async Task BeginUtterance_CalledOncePerLiveMultiChunkUtterance_AndSkippedOnCacheHit()
+    {
+        string twoChunks = new string('a', 180) + "\n\n" + new string('b', 180);
+        var clipboard = new StubClipboardReader(twoChunks);
+        byte[] wav = [1, 2, 3, 4];
+
+        var engine = new FakeSpeechEngine(
+            onSpeakChunk: (_, _) => Task.FromResult(new SpeechChunkResult(SpeechSynthesisOutcome.Completed, wav)));
+        var player = new FakeAudioPlayer();
+        var coordinator = new PlaybackCoordinator(clipboard, audioPlayer: player);
+        coordinator.Configure(CreateConfig(maxChunkLength: 200), engine);
+
+        async Task RunAndWaitIdleAsync()
+        {
+            var idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Action<PlaybackState> handler = s => { if (s == PlaybackState.Idle) idle.TrySetResult(); };
+            coordinator.StateChanged += handler;
+            try
+            {
+                coordinator.OnHotkeyPressed();
+                await idle.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            finally
+            {
+                coordinator.StateChanged -= handler;
+            }
+        }
+
+        // 1. Live 2-chunk utterance invokes BeginUtterance exactly once for both chunks.
+        await RunAndWaitIdleAsync();
+        Assert.Equal(2, engine.ReceivedSsml.Count);
+        Assert.Equal(1, engine.BeginUtteranceCalls);
+
+        // 2. Identical utterance hits local audio cache -> BeginUtterance is NOT called.
+        await RunAndWaitIdleAsync();
+        Assert.Equal(2, engine.ReceivedSsml.Count);
+        Assert.Equal(1, engine.BeginUtteranceCalls);
+        Assert.Equal(2, player.PlayedBuffers.Count);
+    }
+
+    [Fact]
+    public void OnHotkeyPressed_WhenCandidatePoolEmpty_IsSilentNoOpWithoutReadingClipboardOrFlashingState()
+    {
+        int clipboardReads = 0;
+        var clipboard = new CountingClipboardReader("Some text", () => Interlocked.Increment(ref clipboardReads));
+        var engine = new FakeSpeechEngine { TotalResourceCount = 2, AvailableResourceCount = 0 };
+        var states = new ConcurrentQueue<PlaybackState>();
+
+        var coordinator = new PlaybackCoordinator(clipboard);
+        coordinator.StateChanged += states.Enqueue;
+        coordinator.Configure(CreateConfig(), engine);
+
+        coordinator.OnHotkeyPressed();
+
+        Assert.Equal(PlaybackState.Idle, coordinator.State);
+        Assert.Empty(states);
+        Assert.Equal(0, Volatile.Read(ref clipboardReads));
+        Assert.Equal(0, engine.BeginUtteranceCalls);
+        Assert.Empty(engine.ReceivedSsml);
+    }
+
+    private sealed class CountingClipboardReader(string? text, Action onRead) : IClipboardReader
+    {
+        public string? TryReadText()
+        {
+            onRead();
+            return text;
+        }
+    }
+
     private sealed class FakeAudioPlayer : IAudioPlayer
     {
         public Func<byte[], CancellationToken, Task<bool>>? OnPlay { get; set; }
@@ -838,14 +909,19 @@ public sealed class PlaybackCoordinatorTests
         }
 
         private int _stopCalls;
+        private int _beginUtteranceCalls;
 
         public List<string> ReceivedSsml { get; } = [];
         public int StopCalls => Volatile.Read(ref _stopCalls);
-        public string? ActiveFallbackResourceName => null;
+        public int BeginUtteranceCalls => Volatile.Read(ref _beginUtteranceCalls);
+        public int TotalResourceCount { get; set; } = 1;
+        public int AvailableResourceCount { get; set; } = 1;
 
         public void Preconnect()
         {
         }
+
+        public void BeginUtterance() => Interlocked.Increment(ref _beginUtteranceCalls);
 
         public Task<SpeechChunkResult> SpeakSsmlAsync(string ssml, CancellationToken cancellationToken)
         {

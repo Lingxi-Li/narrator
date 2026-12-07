@@ -156,6 +156,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
 
     private readonly IReadOnlyList<AzureSpeechResourceConfig> _resources;
     private readonly Func<int, ISpeechSynthesizerAdapter> _synthesizerFactory;
+    private readonly Func<int, int> _nextRandomIndex;
     private readonly IAppLogger _logger;
     private readonly Action? _beforeStartHook;
     private readonly Action? _beforeOpenConnectionHook;
@@ -164,36 +165,25 @@ public sealed class AzureSpeechEngine : ISpeechEngine
     private readonly TimeSpan _stableConnectionThreshold;
     private readonly int _maxConsecutiveRapidDisconnects;
     private readonly int _maxIdleReconnectsWithoutSpeech;
-    private readonly object _sdkStartLock = new();
     private readonly object _sync = new();
     private readonly CancellationTokenSource _disposeCts = new();
+    private readonly List<int> _candidateResourceIndices;
+    private readonly Dictionary<int, ResourceSlot> _slots = new(2);
+    private readonly HashSet<Task> _pendingSlotDisposals = [];
 
-    private int _activeResourceIndex;
-    private int _synthesizerResourceIndex = -1;
-    private ISpeechSynthesizerAdapter? _synthesizer;
-    private Action? _connectedHandler;
-    private Action? _disconnectedHandler;
-    private int _createSynthesizerResourceIndex = -1;
-    private Task<ISpeechSynthesizerAdapter?>? _createSynthesizerTask;
-    private ConnectionState _connectionState = ConnectionState.Disconnected;
-    private bool _hasConnectedBefore;
-    private long _connectingStartedTimestamp;
-    private long _lastConnectedTimestamp;
-    private TaskCompletionSource? _connectingTcs;
-    private CancellationTokenSource? _reconnectDelayCts;
-    private int _consecutiveRapidDisconnects;
-    private int _consecutiveFailedPreconnects;
-    private int _idleReconnectsWithoutSpeech;
+    private int _currentResourceIndex = -1;
+    private int _nextResourceIndex = -1;
+    private bool _backgroundPreconnectEnabled;
+    private SpeechSynthesisOutcome? _lastExhaustedOutcome;
     private bool _disposed;
-    private bool _synthesizerNeedsReset;
-    private bool _backgroundReconnectSuppressed;
     private bool _inSpeakCall;
     private bool _speakCallStopRequested;
     private bool _stopDispatchedInGeneration;
-    private bool _disconnectedDuringSpeak;
     private long _activeGeneration;
     private bool _speakStarted;
     private bool _stopRequested;
+    private ResourceSlot? _activeSpeakSlot;
+    private ISpeechSynthesizerAdapter? _activeSpeakAdapter;
     private TaskCompletionSource? _generationStopSignal;
     private Task? _inFlightStopTask;
 
@@ -202,6 +192,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
             ValidateResources(config),
             CreateFactory(config),
             logger,
+            nextRandomIndex: null,
             beforeStartHook: null,
             beforeOpenConnectionHook: null,
             DefaultPreconnectJoinTimeout,
@@ -226,6 +217,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
             [new AzureSpeechResourceConfig { Name = "Primary", Key = "test-key", Region = "southeastasia" }],
             _ => (synthesizerFactory ?? throw new ArgumentNullException(nameof(synthesizerFactory)))(),
             logger,
+            nextRandomIndex: null,
             beforeStartHook,
             beforeOpenConnectionHook,
             preconnectJoinTimeout,
@@ -240,6 +232,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
         IReadOnlyList<AzureSpeechResourceConfig> resources,
         Func<int, ISpeechSynthesizerAdapter> synthesizerFactory,
         IAppLogger logger,
+        Func<int, int>? nextRandomIndex = null,
         Action? beforeStartHook = null,
         Action? beforeOpenConnectionHook = null,
         TimeSpan? preconnectJoinTimeout = null,
@@ -255,6 +248,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
 
         _resources = resources;
         _synthesizerFactory = synthesizerFactory ?? throw new ArgumentNullException(nameof(synthesizerFactory));
+        _nextRandomIndex = nextRandomIndex ?? (static count => Random.Shared.Next(count));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _beforeStartHook = beforeStartHook;
         _beforeOpenConnectionHook = beforeOpenConnectionHook;
@@ -263,67 +257,114 @@ public sealed class AzureSpeechEngine : ISpeechEngine
         _stableConnectionThreshold = stableConnectionThreshold ?? DefaultStableConnectionThreshold;
         _maxConsecutiveRapidDisconnects = maxConsecutiveRapidDisconnects;
         _maxIdleReconnectsWithoutSpeech = maxIdleReconnectsWithoutSpeech;
+
+        _candidateResourceIndices = new List<int>(resources.Count);
+        for (int i = 0; i < resources.Count; i++)
+        {
+            _candidateResourceIndices.Add(i);
+        }
+
+        _nextResourceIndex = PickRandomCandidateLocked();
     }
 
-    public string? ActiveFallbackResourceName
+    public int TotalResourceCount => _resources.Count;
+
+    public int AvailableResourceCount
     {
         get
         {
             lock (_sync)
             {
-                return _activeResourceIndex > 0 && _activeResourceIndex < _resources.Count
-                    ? _resources[_activeResourceIndex].Name
-                    : null;
+                return _candidateResourceIndices.Count;
+            }
+        }
+    }
+
+    internal int ActiveSlotCount
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _slots.Count;
+            }
+        }
+    }
+
+    internal int PendingSlotDisposalCount
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _pendingSlotDisposals.Count;
             }
         }
     }
 
     public void Preconnect()
     {
-        CancellationTokenSource? previousDelayCts = null;
-        TaskCompletionSource? staleConnectingTcs = null;
+        var cleanups = new List<DetachedSlotCleanup>();
+        int currentToPreconnect = -1;
+        int nextToPreconnect = -1;
 
         lock (_sync)
         {
-            if (_disposed || _inSpeakCall || _backgroundReconnectSuppressed)
+            if (_disposed || _candidateResourceIndices.Count == 0)
             {
                 return;
             }
 
-            _consecutiveRapidDisconnects = 0;
-            _consecutiveFailedPreconnects = 0;
-            _idleReconnectsWithoutSpeech = 0;
+            _backgroundPreconnectEnabled = true;
 
-            if (_connectionState == ConnectionState.Connected && _synthesizerResourceIndex == _activeResourceIndex)
+            if (_nextResourceIndex < 0 || !_candidateResourceIndices.Contains(_nextResourceIndex))
             {
-                return;
+                _nextResourceIndex = PickRandomCandidateLocked();
             }
 
-            if (_connectionState == ConnectionState.Connecting
-                && _synthesizerResourceIndex == _activeResourceIndex
-                && Stopwatch.GetElapsedTime(_connectingStartedTimestamp) < _preconnectJoinTimeout)
+            ReconcileDesiredSlotsLocked(cleanups, excludedSlot: _activeSpeakSlot);
+
+            if (_currentResourceIndex >= 0 && _candidateResourceIndices.Contains(_currentResourceIndex))
             {
-                return;
+                currentToPreconnect = _currentResourceIndex;
             }
 
-            if (_connectionState == ConnectionState.Connecting)
-            {
-                // Previous pre-connect attempt went stale without firing Connected; allow a fresh attempt.
-                _connectionState = ConnectionState.Disconnected;
-                staleConnectingTcs = _connectingTcs;
-                _connectingTcs = null;
-            }
-
-            previousDelayCts = SchedulePreconnectLocked(TimeSpan.Zero, isIdleReconnect: false);
+            nextToPreconnect = _nextResourceIndex;
         }
 
-        staleConnectingTcs?.TrySetResult();
-        CancelDelayCts(previousDelayCts);
+        // Complete synchronous evictions and register any async disposals BEFORE scheduling
+        // replacement preconnects so live adapters never exceed 2.
+        ExecuteSlotCleanups(cleanups, allowAsyncWaitForSdkStart: true);
+        SchedulePreconnectForDesiredResources(currentToPreconnect, nextToPreconnect);
+    }
+
+    public void BeginUtterance()
+    {
+        var cleanups = new List<DetachedSlotCleanup>();
+        int nextToPreconnect = -1;
+
+        lock (_sync)
+        {
+            if (_disposed || _inSpeakCall || _candidateResourceIndices.Count == 0)
+            {
+                return;
+            }
+
+            nextToPreconnect = AdvanceSelectionForNewUtteranceLocked(cleanups);
+        }
+
+        ExecuteSlotCleanups(cleanups, allowAsyncWaitForSdkStart: true);
+        if (nextToPreconnect >= 0)
+        {
+            SchedulePreconnectForDesiredResources(currentResourceIndex: -1, nextResourceIndex: nextToPreconnect);
+        }
     }
 
     public async Task<SpeechChunkResult> SpeakSsmlAsync(string ssml, CancellationToken cancellationToken)
     {
-        CancellationTokenSource? delayCtsToCancel;
+        var cleanups = new List<DetachedSlotCleanup>();
+        int nextToPreconnect = -1;
+        SpeechSynthesisOutcome? immediateExhaustedOutcome = null;
 
         lock (_sync)
         {
@@ -332,47 +373,73 @@ public sealed class AzureSpeechEngine : ISpeechEngine
                 return new SpeechChunkResult(SpeechSynthesisOutcome.CanceledByUser);
             }
 
-            delayCtsToCancel = DetachReconnectDelayCtsLocked();
-            _inSpeakCall = true;
-            _speakCallStopRequested = false;
-            _consecutiveRapidDisconnects = 0;
-            _consecutiveFailedPreconnects = 0;
-            _idleReconnectsWithoutSpeech = 0;
+            if (_candidateResourceIndices.Count == 0)
+            {
+                immediateExhaustedOutcome = _lastExhaustedOutcome ?? SpeechSynthesisOutcome.Failed;
+            }
+            else
+            {
+                if (_currentResourceIndex < 0 || !_candidateResourceIndices.Contains(_currentResourceIndex))
+                {
+                    nextToPreconnect = AdvanceSelectionForNewUtteranceLocked(cleanups);
+                }
+
+                _inSpeakCall = true;
+                _speakCallStopRequested = false;
+            }
         }
 
-        CancelDelayCts(delayCtsToCancel);
+        ExecuteSlotCleanups(cleanups, allowAsyncWaitForSdkStart: true);
+        if (nextToPreconnect >= 0)
+        {
+            SchedulePreconnectForDesiredResources(currentResourceIndex: -1, nextResourceIndex: nextToPreconnect);
+        }
+
+        if (immediateExhaustedOutcome.HasValue)
+        {
+            return new SpeechChunkResult(immediateExhaustedOutcome.Value);
+        }
 
         long lastGeneration = 0;
+        ResourceSlot? lastSlot = null;
 
         try
         {
             while (true)
             {
-                (SpeechChunkResult result, bool shouldFailover, long generation) =
+                (SpeechChunkResult result, bool shouldFailover, int failoverNextToPreconnect, long generation, ResourceSlot? slot) =
                     await SpeakAttemptAsync(ssml, cancellationToken).ConfigureAwait(false);
                 lastGeneration = generation;
+                lastSlot = slot;
 
                 if (!shouldFailover)
                 {
                     return result;
                 }
 
-                await DrainStopAndCleanupAsync(generation, keepInSpeakCall: true).ConfigureAwait(false);
+                // Drain and dispose the failed slot BEFORE opening the replacement next slot.
+                await DrainStopAndCleanupAsync(generation, slot, keepInSpeakCall: true).ConfigureAwait(false);
+                if (failoverNextToPreconnect >= 0)
+                {
+                    SchedulePreconnectForDesiredResources(currentResourceIndex: -1, nextResourceIndex: failoverNextToPreconnect);
+                }
             }
         }
         finally
         {
-            await DrainStopAndCleanupAsync(lastGeneration, keepInSpeakCall: false).ConfigureAwait(false);
+            await DrainStopAndCleanupAsync(lastGeneration, lastSlot, keepInSpeakCall: false).ConfigureAwait(false);
         }
     }
 
-    private async Task<(SpeechChunkResult Result, bool ShouldFailover, long Generation)> SpeakAttemptAsync(
+    private async Task<(SpeechChunkResult Result, bool ShouldFailover, int FailoverNextToPreconnect, long Generation, ResourceSlot? Slot)> SpeakAttemptAsync(
         string ssml,
         CancellationToken cancellationToken)
     {
-        ISpeechSynthesizerAdapter? adapterToDisposeBeforeStart = null;
+        DetachedSlotCleanup? resetCleanup = null;
+        CancellationTokenSource? slotDelayCts = null;
         Task<ISpeechSynthesizerAdapter?>? createTask;
         ISpeechSynthesizerAdapter? existingSynthesizer;
+        ResourceSlot slot;
         int resourceIndex;
         string resourceName;
         long generation;
@@ -382,20 +449,37 @@ public sealed class AzureSpeechEngine : ISpeechEngine
         {
             if (_disposed || cancellationToken.IsCancellationRequested || _speakCallStopRequested)
             {
-                return (new SpeechChunkResult(SpeechSynthesisOutcome.CanceledByUser), false, 0);
+                return (new SpeechChunkResult(SpeechSynthesisOutcome.CanceledByUser), false, -1, 0, null);
             }
 
-            resourceIndex = _activeResourceIndex;
+            if (_candidateResourceIndices.Count == 0
+                || _currentResourceIndex < 0
+                || !_candidateResourceIndices.Contains(_currentResourceIndex))
+            {
+                return (new SpeechChunkResult(_lastExhaustedOutcome ?? SpeechSynthesisOutcome.Failed), false, -1, 0, null);
+            }
+
+            resourceIndex = _currentResourceIndex;
             resourceName = _resources[resourceIndex].Name;
 
-            if (_synthesizer is not null && (_synthesizerNeedsReset || _synthesizerResourceIndex != resourceIndex))
+            slot = GetOrCreateSlotLocked(resourceIndex);
+            if (slot.NeedsReset)
             {
-                adapterToDisposeBeforeStart = DetachSynthesizerLocked();
-                _synthesizerNeedsReset = false;
+                _slots.Remove(resourceIndex);
+                resetCleanup = DetachSlotLocked(slot);
+                slot = GetOrCreateSlotLocked(resourceIndex);
             }
 
+            slotDelayCts = DetachSlotReconnectDelayCtsLocked(slot);
+            slot.IsInSpeakCall = true;
+            slot.DisconnectedDuringSpeak = false;
+            slot.ConsecutiveRapidDisconnects = 0;
+            slot.ConsecutiveFailedPreconnects = 0;
+            slot.IdleReconnectsWithoutSpeech = 0;
+
+            _activeSpeakSlot = slot;
+            _activeSpeakAdapter = null;
             _stopDispatchedInGeneration = false;
-            _disconnectedDuringSpeak = false;
             generation = ++_activeGeneration;
             _speakStarted = false;
             _stopRequested = false;
@@ -403,11 +487,15 @@ public sealed class AzureSpeechEngine : ISpeechEngine
             generationStopSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             _generationStopSignal = generationStopSignal;
 
-            existingSynthesizer = _synthesizer;
-            createTask = existingSynthesizer is null ? GetOrStartCreateSynthesizerTaskLocked(resourceIndex) : null;
+            existingSynthesizer = slot.Adapter;
+            createTask = existingSynthesizer is null ? GetOrStartCreateSynthesizerTaskLocked(slot) : null;
         }
 
-        DisposeAdapterSafe(adapterToDisposeBeforeStart);
+        CancelDelayCts(slotDelayCts);
+        if (resetCleanup.HasValue)
+        {
+            ExecuteSlotCleanup(resetCleanup.Value, allowAsyncWaitForSdkStart: true);
+        }
 
         try
         {
@@ -425,10 +513,13 @@ public sealed class AzureSpeechEngine : ISpeechEngine
                     bool canceled;
                     lock (_sync)
                     {
-                        canceled = _disposed || cancellationToken.IsCancellationRequested || (_stopRequested && generation == _activeGeneration);
+                        canceled = _disposed
+                            || cancellationToken.IsCancellationRequested
+                            || _speakCallStopRequested
+                            || (_stopRequested && generation == _activeGeneration);
                     }
 
-                    return (new SpeechChunkResult(canceled ? SpeechSynthesisOutcome.CanceledByUser : SpeechSynthesisOutcome.Failed), false, generation);
+                    return (new SpeechChunkResult(canceled ? SpeechSynthesisOutcome.CanceledByUser : SpeechSynthesisOutcome.Failed), false, -1, generation, slot);
                 }
             }
 
@@ -440,22 +531,23 @@ public sealed class AzureSpeechEngine : ISpeechEngine
             lock (_sync)
             {
                 if (!_disposed
+                    && !slot.IsDetached
                     && generation == _activeGeneration
-                    && ReferenceEquals(synthesizer, _synthesizer)
-                    && _connectionState == ConnectionState.Connecting
-                    && _connectingTcs is not null)
+                    && ReferenceEquals(synthesizer, slot.Adapter)
+                    && slot.ConnectionState == ConnectionState.Connecting
+                    && slot.ConnectingTcs is not null)
                 {
-                    TimeSpan elapsed = Stopwatch.GetElapsedTime(_connectingStartedTimestamp);
+                    TimeSpan elapsed = Stopwatch.GetElapsedTime(slot.ConnectingStartedTimestamp);
                     if (elapsed < _preconnectJoinTimeout)
                     {
-                        connectingWaitTask = _connectingTcs.Task;
+                        connectingWaitTask = slot.ConnectingTcs.Task;
                         remainingJoinBudget = _preconnectJoinTimeout - elapsed;
                     }
                     else
                     {
-                        staleConnectingTcs = _connectingTcs;
-                        _connectingTcs = null;
-                        _connectionState = ConnectionState.Disconnected;
+                        staleConnectingTcs = slot.ConnectingTcs;
+                        slot.ConnectingTcs = null;
+                        slot.ConnectionState = ConnectionState.Disconnected;
                     }
                 }
             }
@@ -475,14 +567,15 @@ public sealed class AzureSpeechEngine : ISpeechEngine
                     TaskCompletionSource? timedOutTcs = null;
                     lock (_sync)
                     {
-                        if (ReferenceEquals(synthesizer, _synthesizer)
-                            && _connectionState == ConnectionState.Connecting
-                            && _connectingTcs is not null
-                            && ReferenceEquals(_connectingTcs.Task, connectingWaitTask))
+                        if (!slot.IsDetached
+                            && ReferenceEquals(synthesizer, slot.Adapter)
+                            && slot.ConnectionState == ConnectionState.Connecting
+                            && slot.ConnectingTcs is not null
+                            && ReferenceEquals(slot.ConnectingTcs.Task, connectingWaitTask))
                         {
-                            timedOutTcs = _connectingTcs;
-                            _connectingTcs = null;
-                            _connectionState = ConnectionState.Disconnected;
+                            timedOutTcs = slot.ConnectingTcs;
+                            slot.ConnectingTcs = null;
+                            slot.ConnectionState = ConnectionState.Disconnected;
                         }
                     }
 
@@ -493,22 +586,24 @@ public sealed class AzureSpeechEngine : ISpeechEngine
             _beforeStartHook?.Invoke();
 
             Task<SynthesizerCallResult> speakTask;
-            lock (_sdkStartLock)
+            lock (slot.SdkStartLock)
             {
                 lock (_sync)
                 {
                     if (_disposed
+                        || slot.IsDetached
                         || generation != _activeGeneration
                         || cancellationToken.IsCancellationRequested
                         || _speakCallStopRequested
                         || _stopRequested)
                     {
-                        return (new SpeechChunkResult(SpeechSynthesisOutcome.CanceledByUser), false, generation);
+                        return (new SpeechChunkResult(SpeechSynthesisOutcome.CanceledByUser), false, -1, generation, slot);
                     }
 
-                    // Initiate SDK synthesis under _sdkStartLock -> _sync so neither a delayed
+                    // Initiate SDK synthesis under slot.SdkStartLock -> _sync so neither a delayed
                     // background OpenConnection nor RequestStop can interleave before start.
                     speakTask = synthesizer.SpeakSsmlAsync(ssml);
+                    _activeSpeakAdapter = synthesizer;
                     _speakStarted = true;
                 }
             }
@@ -516,15 +611,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
             SynthesizerCallResult result = await speakTask.ConfigureAwait(false);
             if (result.Completed)
             {
-                lock (_sync)
-                {
-                    if (generation == _activeGeneration)
-                    {
-                        _backgroundReconnectSuppressed = false;
-                    }
-                }
-
-                return (new SpeechChunkResult(SpeechSynthesisOutcome.Completed, result.AudioData), false, generation);
+                return (new SpeechChunkResult(SpeechSynthesisOutcome.Completed, result.AudioData), false, -1, generation, slot);
             }
 
             bool stopWasRequested;
@@ -535,21 +622,23 @@ public sealed class AzureSpeechEngine : ISpeechEngine
 
             if (result.Canceled && (cancellationToken.IsCancellationRequested || stopWasRequested))
             {
-                return (new SpeechChunkResult(SpeechSynthesisOutcome.CanceledByUser), false, generation);
+                return (new SpeechChunkResult(SpeechSynthesisOutcome.CanceledByUser), false, -1, generation, slot);
             }
 
             SpeechSynthesisOutcome outcome = ClassifyFailure(result);
             bool isNonTransient = IsNonTransientAlert(outcome);
             bool canceledDuringFailure = false;
             bool failoverToNext = false;
+            int failoverNextToPreconnect = -1;
             string? nextResourceName = null;
-            CancellationTokenSource? delayCtsToCancelOnLatch = null;
+            int remainingAfterFailure = 0;
+            var failoverCleanups = new List<DetachedSlotCleanup>();
 
             lock (_sync)
             {
                 if (generation == _activeGeneration)
                 {
-                    _synthesizerNeedsReset = true;
+                    slot.NeedsReset = true;
 
                     if (_disposed || cancellationToken.IsCancellationRequested || _speakCallStopRequested)
                     {
@@ -557,62 +646,82 @@ public sealed class AzureSpeechEngine : ISpeechEngine
                     }
                     else if (isNonTransient)
                     {
-                        if (resourceIndex == _activeResourceIndex
-                            && _activeResourceIndex + 1 < _resources.Count)
+                        _candidateResourceIndices.Remove(resourceIndex);
+                        remainingAfterFailure = _candidateResourceIndices.Count;
+
+                        if (_slots.TryGetValue(resourceIndex, out ResourceSlot? mapped) && ReferenceEquals(mapped, slot))
                         {
-                            _activeResourceIndex++;
-                            nextResourceName = _resources[_activeResourceIndex].Name;
+                            _slots.Remove(resourceIndex);
+                        }
+
+                        slot.IsDetached = true;
+
+                        if (_candidateResourceIndices.Count > 0)
+                        {
+                            failoverNextToPreconnect = AdvanceSelectionForNewUtteranceLocked(failoverCleanups, excludedSlot: slot);
+                            nextResourceName = _resources[_currentResourceIndex].Name;
                             failoverToNext = true;
                         }
-                        else if (resourceIndex == _activeResourceIndex)
+                        else
                         {
-                            _backgroundReconnectSuppressed = true;
-                            delayCtsToCancelOnLatch = DetachReconnectDelayCtsLocked();
+                            _currentResourceIndex = -1;
+                            _nextResourceIndex = -1;
+                            _lastExhaustedOutcome = outcome;
+                            ReconcileDesiredSlotsLocked(failoverCleanups, excludedSlot: slot);
                         }
                     }
                 }
             }
 
-            CancelDelayCts(delayCtsToCancelOnLatch);
+            ExecuteSlotCleanups(failoverCleanups, allowAsyncWaitForSdkStart: true);
 
             if (canceledDuringFailure)
             {
-                return (new SpeechChunkResult(SpeechSynthesisOutcome.CanceledByUser), false, generation);
+                return (new SpeechChunkResult(SpeechSynthesisOutcome.CanceledByUser), false, -1, generation, slot);
             }
 
             if (failoverToNext)
             {
                 _logger.Warn(
-                    $"Azure Speech resource '{resourceName}' failed ({outcome}); failing over to '{nextResourceName}'. {result.CancellationSummary ?? string.Empty}".TrimEnd());
-                return (new SpeechChunkResult(outcome), true, generation);
+                    $"Azure Speech resource '{resourceName}' failed ({outcome}) and was removed from the candidate pool ({remainingAfterFailure}/{_resources.Count} remaining); retrying with '{nextResourceName}'. {result.CancellationSummary ?? string.Empty}".TrimEnd());
+                return (new SpeechChunkResult(outcome), true, failoverNextToPreconnect, generation, slot);
             }
 
-            _logger.Error($"Azure Speech resource '{resourceName}' synthesis failed ({outcome}): {result.CancellationSummary ?? "Unknown error"}");
-            return (new SpeechChunkResult(outcome), false, generation);
+            if (isNonTransient)
+            {
+                _logger.Error(
+                    $"Azure Speech resource '{resourceName}' failed ({outcome}) and was removed; candidate pool is now empty (0/{_resources.Count}): {result.CancellationSummary ?? "Unknown error"}");
+            }
+            else
+            {
+                _logger.Error($"Azure Speech resource '{resourceName}' synthesis failed ({outcome}): {result.CancellationSummary ?? "Unknown error"}");
+            }
+
+            return (new SpeechChunkResult(outcome), false, -1, generation, slot);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            return (new SpeechChunkResult(SpeechSynthesisOutcome.CanceledByUser), false, generation);
+            return (new SpeechChunkResult(SpeechSynthesisOutcome.CanceledByUser), false, -1, generation, slot);
         }
         catch (Exception ex)
         {
             bool stopWasRequested;
             lock (_sync)
             {
-                stopWasRequested = _stopRequested && generation == _activeGeneration;
+                stopWasRequested = _speakCallStopRequested || (_stopRequested && generation == _activeGeneration);
                 if (!cancellationToken.IsCancellationRequested && !stopWasRequested && generation == _activeGeneration)
                 {
-                    _synthesizerNeedsReset = true;
+                    slot.NeedsReset = true;
                 }
             }
 
             if (cancellationToken.IsCancellationRequested || stopWasRequested)
             {
-                return (new SpeechChunkResult(SpeechSynthesisOutcome.CanceledByUser), false, generation);
+                return (new SpeechChunkResult(SpeechSynthesisOutcome.CanceledByUser), false, -1, generation, slot);
             }
 
             _logger.Error($"Azure Speech resource '{resourceName}' synthesis threw an exception.", ex);
-            return (new SpeechChunkResult(SpeechSynthesisOutcome.Failed), false, generation);
+            return (new SpeechChunkResult(SpeechSynthesisOutcome.Failed), false, -1, generation, slot);
         }
     }
 
@@ -631,8 +740,8 @@ public sealed class AzureSpeechEngine : ISpeechEngine
 
     public void Dispose()
     {
-        ISpeechSynthesizerAdapter? toDispose;
-        CancellationTokenSource? delayCtsToCancel;
+        List<DetachedSlotCleanup> cleanups;
+        Task[] pendingDisposals;
         TaskCompletionSource? stopSignal;
 
         lock (_sync)
@@ -643,15 +752,19 @@ public sealed class AzureSpeechEngine : ISpeechEngine
             }
 
             _disposed = true;
-            delayCtsToCancel = DetachReconnectDelayCtsLocked();
-            toDispose = DetachSynthesizerLocked();
-            _synthesizerNeedsReset = false;
+            cleanups = new List<DetachedSlotCleanup>(_slots.Count);
+            foreach (ResourceSlot slot in _slots.Values)
+            {
+                cleanups.Add(DetachSlotLocked(slot));
+            }
+
+            _slots.Clear();
+            pendingDisposals = _pendingSlotDisposals.ToArray();
             stopSignal = _generationStopSignal;
             _generationStopSignal = null;
         }
 
         stopSignal?.TrySetResult();
-        CancelDelayCts(delayCtsToCancel);
 
         try
         {
@@ -661,13 +774,21 @@ public sealed class AzureSpeechEngine : ISpeechEngine
         {
         }
 
-        // Wait for any in-flight OpenConnection() call to finish before disposing the adapter.
-        lock (_sdkStartLock)
+        // Wait for any in-flight OpenConnection() call on each slot to finish before disposing its adapter.
+        // Never start a fire-and-forget StopSpeakingAsync here; callers must drain before Dispose.
+        ExecuteSlotCleanups(cleanups, allowAsyncWaitForSdkStart: false);
+
+        if (pendingDisposals.Length > 0)
         {
+            try
+            {
+                Task.WaitAll(pendingDisposals);
+            }
+            catch (AggregateException)
+            {
+            }
         }
 
-        // Never start a fire-and-forget StopSpeakingAsync here; callers must drain before Dispose.
-        DisposeAdapterSafe(toDispose);
         _disposeCts.Dispose();
     }
 
@@ -696,41 +817,223 @@ public sealed class AzureSpeechEngine : ISpeechEngine
         return index => new AzureSpeechSynthesizerAdapter(speechConfigs[index]);
     }
 
-    private Task<ISpeechSynthesizerAdapter?> GetOrStartCreateSynthesizerTaskLocked(int resourceIndex)
+    private int PickRandomCandidateLocked()
     {
-        if (_synthesizer is not null && _synthesizerResourceIndex == resourceIndex)
+        int count = _candidateResourceIndices.Count;
+        if (count == 0)
         {
-            return Task.FromResult<ISpeechSynthesizerAdapter?>(_synthesizer);
+            return -1;
         }
 
-        if (_createSynthesizerTask is not null
-            && !_createSynthesizerTask.IsCompleted
-            && _createSynthesizerResourceIndex == resourceIndex)
+        int choice = count == 1 ? 0 : _nextRandomIndex(count);
+        if ((uint)choice >= (uint)count)
         {
-            return _createSynthesizerTask;
+            choice = ((choice % count) + count) % count;
         }
 
-        _createSynthesizerResourceIndex = resourceIndex;
-        _createSynthesizerTask = Task.Run(() => CreateAndInstallSynthesizer(resourceIndex));
-        return _createSynthesizerTask;
+        return _candidateResourceIndices[choice];
     }
 
-    private ISpeechSynthesizerAdapter? CreateAndInstallSynthesizer(int resourceIndex)
+    private int AdvanceSelectionForNewUtteranceLocked(
+        List<DetachedSlotCleanup> cleanups,
+        ResourceSlot? excludedSlot = null)
+    {
+        if (_candidateResourceIndices.Count == 0)
+        {
+            _currentResourceIndex = -1;
+            _nextResourceIndex = -1;
+            ReconcileDesiredSlotsLocked(cleanups, excludedSlot);
+            return -1;
+        }
+
+        _currentResourceIndex = _nextResourceIndex >= 0 && _candidateResourceIndices.Contains(_nextResourceIndex)
+            ? _nextResourceIndex
+            : PickRandomCandidateLocked();
+
+        _nextResourceIndex = PickRandomCandidateLocked();
+
+        ReconcileDesiredSlotsLocked(cleanups, excludedSlot);
+
+        // Keep an existing slot for current untouched so warm/connecting sockets are reused seamlessly.
+        _ = GetOrCreateSlotLocked(_currentResourceIndex);
+
+        if (_nextResourceIndex != _currentResourceIndex)
+        {
+            _ = GetOrCreateSlotLocked(_nextResourceIndex);
+            if (_backgroundPreconnectEnabled)
+            {
+                return _nextResourceIndex;
+            }
+        }
+
+        return -1;
+    }
+
+    private void SchedulePreconnectForDesiredResources(int currentResourceIndex, int nextResourceIndex)
+    {
+        var delayCtsToCancel = new List<CancellationTokenSource>();
+        var staleTcsToComplete = new List<TaskCompletionSource>();
+
+        lock (_sync)
+        {
+            if (_disposed || _candidateResourceIndices.Count == 0)
+            {
+                return;
+            }
+
+            if (currentResourceIndex >= 0
+                && currentResourceIndex == _currentResourceIndex
+                && _candidateResourceIndices.Contains(currentResourceIndex))
+            {
+                EnsureSlotPreconnectedLocked(currentResourceIndex, resetCounters: true, delayCtsToCancel, staleTcsToComplete);
+            }
+
+            if (nextResourceIndex >= 0
+                && nextResourceIndex == _nextResourceIndex
+                && nextResourceIndex != currentResourceIndex
+                && _candidateResourceIndices.Contains(nextResourceIndex))
+            {
+                EnsureSlotPreconnectedLocked(nextResourceIndex, resetCounters: true, delayCtsToCancel, staleTcsToComplete);
+            }
+        }
+
+        CompleteTcsList(staleTcsToComplete);
+        CancelDelayCtsList(delayCtsToCancel);
+    }
+
+    private void ReconcileDesiredSlotsLocked(
+        List<DetachedSlotCleanup> cleanups,
+        ResourceSlot? excludedSlot = null)
+    {
+        int desiredCurrent = _currentResourceIndex >= 0 && _candidateResourceIndices.Contains(_currentResourceIndex)
+            ? _currentResourceIndex
+            : -1;
+        int desiredNext = _nextResourceIndex >= 0 && _candidateResourceIndices.Contains(_nextResourceIndex)
+            ? _nextResourceIndex
+            : -1;
+
+        List<int>? indicesToRemove = null;
+        foreach (KeyValuePair<int, ResourceSlot> entry in _slots)
+        {
+            if (ReferenceEquals(entry.Value, excludedSlot))
+            {
+                continue;
+            }
+
+            if (entry.Key != desiredCurrent && entry.Key != desiredNext)
+            {
+                indicesToRemove ??= [];
+                indicesToRemove.Add(entry.Key);
+            }
+        }
+
+        if (indicesToRemove is null)
+        {
+            return;
+        }
+
+        foreach (int index in indicesToRemove)
+        {
+            ResourceSlot evicted = _slots[index];
+            _slots.Remove(index);
+            cleanups.Add(DetachSlotLocked(evicted));
+        }
+    }
+
+    private ResourceSlot GetOrCreateSlotLocked(int resourceIndex)
+    {
+        if (_slots.TryGetValue(resourceIndex, out ResourceSlot? existing))
+        {
+            return existing;
+        }
+
+        var created = new ResourceSlot(resourceIndex);
+        _slots[resourceIndex] = created;
+        return created;
+    }
+
+    private void EnsureSlotPreconnectedLocked(
+        int resourceIndex,
+        bool resetCounters,
+        List<CancellationTokenSource> delayCtsToCancel,
+        List<TaskCompletionSource> staleTcsToComplete)
+    {
+        if (_disposed || resourceIndex < 0 || !_candidateResourceIndices.Contains(resourceIndex))
+        {
+            return;
+        }
+
+        ResourceSlot slot = GetOrCreateSlotLocked(resourceIndex);
+        if (slot.IsInSpeakCall)
+        {
+            return;
+        }
+
+        if (resetCounters)
+        {
+            slot.ConsecutiveRapidDisconnects = 0;
+            slot.ConsecutiveFailedPreconnects = 0;
+            slot.IdleReconnectsWithoutSpeech = 0;
+        }
+
+        if (slot.ConnectionState == ConnectionState.Connected)
+        {
+            return;
+        }
+
+        if (slot.ConnectionState == ConnectionState.Connecting
+            && Stopwatch.GetElapsedTime(slot.ConnectingStartedTimestamp) < _preconnectJoinTimeout)
+        {
+            return;
+        }
+
+        if (slot.ConnectionState == ConnectionState.Connecting)
+        {
+            // Previous pre-connect attempt went stale without firing Connected; allow a fresh attempt.
+            slot.ConnectionState = ConnectionState.Disconnected;
+            if (slot.ConnectingTcs is not null)
+            {
+                staleTcsToComplete.Add(slot.ConnectingTcs);
+                slot.ConnectingTcs = null;
+            }
+        }
+
+        CancellationTokenSource? previousDelay = SchedulePreconnectForSlotLocked(slot, TimeSpan.Zero, isIdleReconnect: false);
+        if (previousDelay is not null)
+        {
+            delayCtsToCancel.Add(previousDelay);
+        }
+    }
+
+    private Task<ISpeechSynthesizerAdapter?> GetOrStartCreateSynthesizerTaskLocked(ResourceSlot slot)
+    {
+        if (slot.Adapter is not null)
+        {
+            return Task.FromResult<ISpeechSynthesizerAdapter?>(slot.Adapter);
+        }
+
+        if (slot.CreateTask is not null && !slot.CreateTask.IsCompleted)
+        {
+            return slot.CreateTask;
+        }
+
+        slot.CreateTask = Task.Run(() => CreateAndInstallSynthesizer(slot));
+        return slot.CreateTask;
+    }
+
+    private ISpeechSynthesizerAdapter? CreateAndInstallSynthesizer(ResourceSlot slot)
     {
         ISpeechSynthesizerAdapter created;
         try
         {
-            created = _synthesizerFactory(resourceIndex);
+            created = _synthesizerFactory(slot.ResourceIndex);
         }
         catch (Exception ex)
         {
-            _logger.Error($"Failed to create Azure Speech synthesizer for resource '{_resources[resourceIndex].Name}'.", ex);
+            _logger.Error($"Failed to create Azure Speech synthesizer for resource '{_resources[slot.ResourceIndex].Name}'.", ex);
             lock (_sync)
             {
-                if (_createSynthesizerResourceIndex == resourceIndex)
-                {
-                    _createSynthesizerTask = null;
-                }
+                slot.CreateTask = null;
             }
 
             return null;
@@ -739,14 +1042,11 @@ public sealed class AzureSpeechEngine : ISpeechEngine
         bool installed = false;
         lock (_sync)
         {
-            if (_createSynthesizerResourceIndex == resourceIndex)
-            {
-                _createSynthesizerTask = null;
-            }
+            slot.CreateTask = null;
 
-            if (!_disposed && _synthesizer is null && _activeResourceIndex == resourceIndex)
+            if (!_disposed && !slot.IsDetached && slot.Adapter is null)
             {
-                AttachSynthesizerLocked(created, resourceIndex);
+                AttachAdapterToSlotLocked(slot, created);
                 installed = true;
             }
         }
@@ -756,141 +1056,212 @@ public sealed class AzureSpeechEngine : ISpeechEngine
             DisposeAdapterSafe(created);
             lock (_sync)
             {
-                return !_disposed && _synthesizerResourceIndex == resourceIndex ? _synthesizer : null;
+                return !_disposed && !slot.IsDetached ? slot.Adapter : null;
             }
         }
 
         return created;
     }
 
-    private void AttachSynthesizerLocked(ISpeechSynthesizerAdapter adapter, int resourceIndex)
+    private void AttachAdapterToSlotLocked(ResourceSlot slot, ISpeechSynthesizerAdapter adapter)
     {
-        _synthesizer = adapter;
-        _synthesizerResourceIndex = resourceIndex;
-        _connectionState = ConnectionState.Disconnected;
-        _hasConnectedBefore = false;
-        _connectingTcs = null;
+        slot.Adapter = adapter;
+        slot.ConnectionState = ConnectionState.Disconnected;
+        slot.HasConnectedBefore = false;
+        slot.ConnectingTcs = null;
 
-        Action connectedHandler = () => OnAdapterConnected(adapter);
-        Action disconnectedHandler = () => OnAdapterDisconnected(adapter);
-        _connectedHandler = connectedHandler;
-        _disconnectedHandler = disconnectedHandler;
+        Action connectedHandler = () => OnAdapterConnected(slot, adapter);
+        Action disconnectedHandler = () => OnAdapterDisconnected(slot, adapter);
+        slot.ConnectedHandler = connectedHandler;
+        slot.DisconnectedHandler = disconnectedHandler;
 
         adapter.Connected += connectedHandler;
         adapter.Disconnected += disconnectedHandler;
     }
 
-    private ISpeechSynthesizerAdapter? DetachSynthesizerLocked()
+    private DetachedSlotCleanup DetachSlotLocked(ResourceSlot slot)
     {
-        ISpeechSynthesizerAdapter? current = _synthesizer;
+        slot.IsDetached = true;
+
+        ISpeechSynthesizerAdapter? current = slot.Adapter;
         if (current is not null)
         {
-            if (_connectedHandler is not null)
+            if (slot.ConnectedHandler is not null)
             {
-                current.Connected -= _connectedHandler;
+                current.Connected -= slot.ConnectedHandler;
             }
 
-            if (_disconnectedHandler is not null)
+            if (slot.DisconnectedHandler is not null)
             {
-                current.Disconnected -= _disconnectedHandler;
+                current.Disconnected -= slot.DisconnectedHandler;
             }
         }
 
-        _synthesizer = null;
-        _synthesizerResourceIndex = -1;
-        _connectedHandler = null;
-        _disconnectedHandler = null;
-        _connectionState = ConnectionState.Disconnected;
-        _hasConnectedBefore = false;
-        _connectingTcs?.TrySetResult();
-        _connectingTcs = null;
+        slot.Adapter = null;
+        slot.ConnectedHandler = null;
+        slot.DisconnectedHandler = null;
+        slot.ConnectionState = ConnectionState.Disconnected;
+        slot.HasConnectedBefore = false;
 
-        return current;
+        TaskCompletionSource? connectingTcs = slot.ConnectingTcs;
+        slot.ConnectingTcs = null;
+
+        CancellationTokenSource? delayCts = DetachSlotReconnectDelayCtsLocked(slot);
+
+        return new DetachedSlotCleanup(slot, current, delayCts, connectingTcs);
     }
 
-    private void OnAdapterConnected(ISpeechSynthesizerAdapter adapter)
+    private void ExecuteSlotCleanups(List<DetachedSlotCleanup> cleanups, bool allowAsyncWaitForSdkStart)
+    {
+        for (int i = 0; i < cleanups.Count; i++)
+        {
+            ExecuteSlotCleanup(cleanups[i], allowAsyncWaitForSdkStart);
+        }
+    }
+
+    private void ExecuteSlotCleanup(DetachedSlotCleanup cleanup, bool allowAsyncWaitForSdkStart)
+    {
+        cleanup.ConnectingTcs?.TrySetResult();
+        CancelDelayCts(cleanup.DelayCts);
+
+        if (cleanup.Adapter is null)
+        {
+            return;
+        }
+
+        if (allowAsyncWaitForSdkStart)
+        {
+            if (Monitor.TryEnter(cleanup.Slot.SdkStartLock))
+            {
+                Monitor.Exit(cleanup.Slot.SdkStartLock);
+                DisposeAdapterSafe(cleanup.Adapter);
+                return;
+            }
+
+            // Slot is currently inside OpenConnection(); register completion atomically BEFORE
+            // starting the worker so the worker can never finish and remove itself prior to Add().
+            var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_sync)
+            {
+                _pendingSlotDisposals.Add(completion.Task);
+            }
+
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    lock (cleanup.Slot.SdkStartLock)
+                    {
+                    }
+
+                    DisposeAdapterSafe(cleanup.Adapter);
+                }
+                finally
+                {
+                    lock (_sync)
+                    {
+                        _pendingSlotDisposals.Remove(completion.Task);
+                    }
+
+                    completion.TrySetResult();
+                }
+            });
+
+            return;
+        }
+
+        lock (cleanup.Slot.SdkStartLock)
+        {
+        }
+
+        DisposeAdapterSafe(cleanup.Adapter);
+    }
+
+    private void OnAdapterConnected(ResourceSlot slot, ISpeechSynthesizerAdapter adapter)
     {
         TaskCompletionSource? connectingTcs = null;
 
         lock (_sync)
         {
-            if (_disposed || !ReferenceEquals(adapter, _synthesizer))
+            if (_disposed || slot.IsDetached || !ReferenceEquals(adapter, slot.Adapter))
             {
                 return;
             }
 
-            _connectionState = ConnectionState.Connected;
-            _hasConnectedBefore = true;
-            _consecutiveFailedPreconnects = 0;
-            _lastConnectedTimestamp = Stopwatch.GetTimestamp();
-            connectingTcs = _connectingTcs;
-            _connectingTcs = null;
+            slot.ConnectionState = ConnectionState.Connected;
+            slot.HasConnectedBefore = true;
+            slot.ConsecutiveFailedPreconnects = 0;
+            slot.LastConnectedTimestamp = Stopwatch.GetTimestamp();
+            connectingTcs = slot.ConnectingTcs;
+            slot.ConnectingTcs = null;
         }
 
         connectingTcs?.TrySetResult();
     }
 
-    private void OnAdapterDisconnected(ISpeechSynthesizerAdapter adapter)
+    private void OnAdapterDisconnected(ResourceSlot slot, ISpeechSynthesizerAdapter adapter)
     {
         CancellationTokenSource? previousDelayCts = null;
         TaskCompletionSource? connectingTcs = null;
 
         lock (_sync)
         {
-            if (_disposed || !ReferenceEquals(adapter, _synthesizer))
+            if (_disposed || slot.IsDetached || !ReferenceEquals(adapter, slot.Adapter))
             {
                 return;
             }
 
-            bool wasConnected = _connectionState == ConnectionState.Connected;
-            _connectionState = ConnectionState.Disconnected;
-            connectingTcs = _connectingTcs;
-            _connectingTcs = null;
+            bool wasConnected = slot.ConnectionState == ConnectionState.Connected;
+            slot.ConnectionState = ConnectionState.Disconnected;
+            connectingTcs = slot.ConnectingTcs;
+            slot.ConnectingTcs = null;
 
-            // Do not start reconnecting while synthesis or StopSpeakingAsync is active;
+            // Do not start reconnecting this slot while synthesis or StopSpeakingAsync is active on it;
             // record the disconnect so DrainStopAndCleanupAsync re-warms once drained.
-            if (_inSpeakCall)
+            if (slot.IsInSpeakCall)
             {
-                if (wasConnected || _hasConnectedBefore)
+                if (wasConnected || slot.HasConnectedBefore)
                 {
-                    _disconnectedDuringSpeak = true;
+                    slot.DisconnectedDuringSpeak = true;
                 }
 
                 goto Finish;
             }
 
-            if (!_hasConnectedBefore || _backgroundReconnectSuppressed)
+            if (!slot.HasConnectedBefore || _candidateResourceIndices.Count == 0)
             {
                 goto Finish;
             }
 
-            if (_idleReconnectsWithoutSpeech >= _maxIdleReconnectsWithoutSpeech)
+            if (slot.IdleReconnectsWithoutSpeech >= _maxIdleReconnectsWithoutSpeech)
             {
-                _logger.Info("Idle WebSocket closed after maximum background reconnects without speech; deferring reconnect until next utterance.");
+                _logger.Info(
+                    $"Idle WebSocket for '{_resources[slot.ResourceIndex].Name}' closed after maximum background reconnects without speech; deferring reconnect until next utterance.");
                 goto Finish;
             }
 
             TimeSpan delay;
-            if (wasConnected && Stopwatch.GetElapsedTime(_lastConnectedTimestamp) < _stableConnectionThreshold)
+            if (wasConnected && Stopwatch.GetElapsedTime(slot.LastConnectedTimestamp) < _stableConnectionThreshold)
             {
-                _consecutiveRapidDisconnects++;
-                if (_consecutiveRapidDisconnects > _maxConsecutiveRapidDisconnects)
+                slot.ConsecutiveRapidDisconnects++;
+                if (slot.ConsecutiveRapidDisconnects > _maxConsecutiveRapidDisconnects)
                 {
-                    _logger.Warn("Suppressing background auto-reconnect after consecutive rapid disconnects; will reconnect on next utterance.");
+                    _logger.Warn(
+                        $"Suppressing background auto-reconnect for '{_resources[slot.ResourceIndex].Name}' after consecutive rapid disconnects; will reconnect on next utterance.");
                     goto Finish;
                 }
 
-                int multiplier = 1 << (_consecutiveRapidDisconnects - 1);
+                int multiplier = 1 << (slot.ConsecutiveRapidDisconnects - 1);
                 delay = TimeSpan.FromMilliseconds(_idleReconnectBaseDelay.TotalMilliseconds * multiplier);
             }
             else
             {
-                _consecutiveRapidDisconnects = 0;
+                slot.ConsecutiveRapidDisconnects = 0;
                 delay = _idleReconnectBaseDelay;
             }
 
-            _idleReconnectsWithoutSpeech++;
-            previousDelayCts = SchedulePreconnectLocked(delay, isIdleReconnect: true);
+            slot.IdleReconnectsWithoutSpeech++;
+            previousDelayCts = SchedulePreconnectForSlotLocked(slot, delay, isIdleReconnect: true);
         }
 
     Finish:
@@ -898,23 +1269,28 @@ public sealed class AzureSpeechEngine : ISpeechEngine
         CancelDelayCts(previousDelayCts);
     }
 
-    private CancellationTokenSource? SchedulePreconnectLocked(TimeSpan delay, bool isIdleReconnect)
+    private CancellationTokenSource? SchedulePreconnectForSlotLocked(ResourceSlot slot, TimeSpan delay, bool isIdleReconnect)
     {
-        if (_disposed || _inSpeakCall || _backgroundReconnectSuppressed)
+        if (_disposed || slot.IsDetached || slot.IsInSpeakCall || _candidateResourceIndices.Count == 0)
         {
             return null;
         }
 
-        CancellationTokenSource? previousDelayCts = DetachReconnectDelayCtsLocked();
+        if (!_slots.TryGetValue(slot.ResourceIndex, out ResourceSlot? mapped) || !ReferenceEquals(mapped, slot))
+        {
+            return null;
+        }
+
+        CancellationTokenSource? previousDelayCts = DetachSlotReconnectDelayCtsLocked(slot);
 
         CancellationTokenSource delayCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
-        _reconnectDelayCts = delayCts;
+        slot.ReconnectDelayCts = delayCts;
 
-        _ = Task.Run(() => RunPreconnectAsync(delay, delayCts, isIdleReconnect));
+        _ = Task.Run(() => RunPreconnectAsync(slot, delay, delayCts, isIdleReconnect));
         return previousDelayCts;
     }
 
-    private async Task RunPreconnectAsync(TimeSpan delay, CancellationTokenSource delayCts, bool isIdleReconnect)
+    private async Task RunPreconnectAsync(ResourceSlot slot, TimeSpan delay, CancellationTokenSource delayCts, bool isIdleReconnect)
     {
         try
         {
@@ -928,27 +1304,58 @@ public sealed class AzureSpeechEngine : ISpeechEngine
                 return;
             }
 
+            // Wait for any evicted slot disposals to complete before creating/opening a replacement
+            // adapter so total live adapters/connections never exceed 2.
+            while (true)
+            {
+                Task[]? pendingDisposals;
+                lock (_sync)
+                {
+                    if (_disposed
+                        || slot.IsDetached
+                        || slot.IsInSpeakCall
+                        || _candidateResourceIndices.Count == 0
+                        || delayCts.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    pendingDisposals = _pendingSlotDisposals.Count > 0
+                        ? _pendingSlotDisposals.ToArray()
+                        : null;
+                }
+
+                if (pendingDisposals is null)
+                {
+                    break;
+                }
+
+                await Task.WhenAll(pendingDisposals).WaitAsync(delayCts.Token).ConfigureAwait(false);
+            }
+
             Task<ISpeechSynthesizerAdapter?>? createTask = null;
             ISpeechSynthesizerAdapter? existingSynthesizer;
-            int resourceIndex;
 
             lock (_sync)
             {
-                if (_disposed || _inSpeakCall || _backgroundReconnectSuppressed || delayCts.IsCancellationRequested)
+                if (_disposed
+                    || slot.IsDetached
+                    || slot.IsInSpeakCall
+                    || _candidateResourceIndices.Count == 0
+                    || delayCts.IsCancellationRequested)
                 {
                     return;
                 }
 
-                if (_connectionState != ConnectionState.Disconnected)
+                if (slot.ConnectionState != ConnectionState.Disconnected)
                 {
                     return;
                 }
 
-                resourceIndex = _activeResourceIndex;
-                existingSynthesizer = _synthesizerResourceIndex == resourceIndex ? _synthesizer : null;
+                existingSynthesizer = slot.Adapter;
                 if (existingSynthesizer is null)
                 {
-                    createTask = GetOrStartCreateSynthesizerTaskLocked(resourceIndex);
+                    createTask = GetOrStartCreateSynthesizerTaskLocked(slot);
                 }
             }
 
@@ -967,25 +1374,25 @@ public sealed class AzureSpeechEngine : ISpeechEngine
             TaskCompletionSource? connectingTcs = null;
             Exception? openException = null;
 
-            lock (_sdkStartLock)
+            lock (slot.SdkStartLock)
             {
                 lock (_sync)
                 {
                     if (_disposed
-                        || _inSpeakCall
-                        || _backgroundReconnectSuppressed
+                        || slot.IsDetached
+                        || slot.IsInSpeakCall
+                        || _candidateResourceIndices.Count == 0
                         || delayCts.IsCancellationRequested
-                        || resourceIndex != _activeResourceIndex
-                        || !ReferenceEquals(adapter, _synthesizer)
-                        || _connectionState != ConnectionState.Disconnected)
+                        || !ReferenceEquals(adapter, slot.Adapter)
+                        || slot.ConnectionState != ConnectionState.Disconnected)
                     {
                         return;
                     }
 
                     connectingTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                    _connectingTcs = connectingTcs;
-                    _connectingStartedTimestamp = Stopwatch.GetTimestamp();
-                    _connectionState = ConnectionState.Connecting;
+                    slot.ConnectingTcs = connectingTcs;
+                    slot.ConnectingStartedTimestamp = Stopwatch.GetTimestamp();
+                    slot.ConnectionState = ConnectionState.Connecting;
                 }
 
                 try
@@ -1000,8 +1407,9 @@ public sealed class AzureSpeechEngine : ISpeechEngine
 
             if (openException is not null)
             {
-                _logger.Warn($"Background Azure Speech {(isIdleReconnect ? "reconnect" : "pre-connect")} failed: {openException.Message}");
-                HandleFailedPreconnectAttempt(adapter, connectingTcs!, delayCts);
+                _logger.Warn(
+                    $"Background Azure Speech {(isIdleReconnect ? "reconnect" : "pre-connect")} failed for '{_resources[slot.ResourceIndex].Name}': {openException.Message}");
+                HandleFailedPreconnectAttempt(slot, adapter, connectingTcs!, delayCts);
                 return;
             }
 
@@ -1015,14 +1423,15 @@ public sealed class AzureSpeechEngine : ISpeechEngine
                 }
                 catch (TimeoutException)
                 {
-                    _logger.Warn($"Background Azure Speech {(isIdleReconnect ? "reconnect" : "pre-connect")} timed out waiting for WebSocket connection.");
-                    HandleFailedPreconnectAttempt(adapter, connectingTcs, delayCts);
+                    _logger.Warn(
+                        $"Background Azure Speech {(isIdleReconnect ? "reconnect" : "pre-connect")} timed out waiting for WebSocket connection on '{_resources[slot.ResourceIndex].Name}'.");
+                    HandleFailedPreconnectAttempt(slot, adapter, connectingTcs, delayCts);
                 }
             }
         }
         catch (OperationCanceledException)
         {
-            // Expected on dispose or when superseded by speech or another reconnect.
+            // Expected on dispose or when superseded by speech, slot eviction, or another reconnect.
         }
         catch (Exception ex)
         {
@@ -1032,9 +1441,9 @@ public sealed class AzureSpeechEngine : ISpeechEngine
         {
             lock (_sync)
             {
-                if (ReferenceEquals(_reconnectDelayCts, delayCts))
+                if (ReferenceEquals(slot.ReconnectDelayCts, delayCts))
                 {
-                    _reconnectDelayCts = null;
+                    slot.ReconnectDelayCts = null;
                 }
             }
 
@@ -1043,6 +1452,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
     }
 
     private void HandleFailedPreconnectAttempt(
+        ResourceSlot slot,
         ISpeechSynthesizerAdapter adapter,
         TaskCompletionSource attemptTcs,
         CancellationTokenSource currentDelayCts)
@@ -1052,38 +1462,40 @@ public sealed class AzureSpeechEngine : ISpeechEngine
 
         lock (_sync)
         {
-            if (ReferenceEquals(adapter, _synthesizer) && ReferenceEquals(_connectingTcs, attemptTcs))
+            if (ReferenceEquals(adapter, slot.Adapter) && ReferenceEquals(slot.ConnectingTcs, attemptTcs))
             {
-                _connectionState = ConnectionState.Disconnected;
-                _connectingTcs = null;
+                slot.ConnectionState = ConnectionState.Disconnected;
+                slot.ConnectingTcs = null;
                 shouldCompleteTcs = true;
             }
 
             if (_disposed
-                || _inSpeakCall
-                || _backgroundReconnectSuppressed
+                || slot.IsDetached
+                || slot.IsInSpeakCall
+                || _candidateResourceIndices.Count == 0
                 || currentDelayCts.IsCancellationRequested
-                || !ReferenceEquals(adapter, _synthesizer))
+                || !ReferenceEquals(adapter, slot.Adapter))
             {
                 goto Finish;
             }
 
-            if (_idleReconnectsWithoutSpeech >= _maxIdleReconnectsWithoutSpeech)
+            if (slot.IdleReconnectsWithoutSpeech >= _maxIdleReconnectsWithoutSpeech)
             {
                 goto Finish;
             }
 
-            _consecutiveFailedPreconnects++;
-            if (_consecutiveFailedPreconnects > _maxConsecutiveRapidDisconnects)
+            slot.ConsecutiveFailedPreconnects++;
+            if (slot.ConsecutiveFailedPreconnects > _maxConsecutiveRapidDisconnects)
             {
-                _logger.Warn("Suppressing background pre-connect after consecutive failed attempts; will connect on next utterance.");
+                _logger.Warn(
+                    $"Suppressing background pre-connect for '{_resources[slot.ResourceIndex].Name}' after consecutive failed attempts; will connect on next utterance.");
                 goto Finish;
             }
 
-            int multiplier = 1 << (_consecutiveFailedPreconnects - 1);
+            int multiplier = 1 << (slot.ConsecutiveFailedPreconnects - 1);
             TimeSpan backoff = TimeSpan.FromMilliseconds(_idleReconnectBaseDelay.TotalMilliseconds * multiplier);
-            _idleReconnectsWithoutSpeech++;
-            previousDelayCts = SchedulePreconnectLocked(backoff, isIdleReconnect: true);
+            slot.IdleReconnectsWithoutSpeech++;
+            previousDelayCts = SchedulePreconnectForSlotLocked(slot, backoff, isIdleReconnect: true);
         }
 
     Finish:
@@ -1129,10 +1541,10 @@ public sealed class AzureSpeechEngine : ISpeechEngine
         }
     }
 
-    private CancellationTokenSource? DetachReconnectDelayCtsLocked()
+    private static CancellationTokenSource? DetachSlotReconnectDelayCtsLocked(ResourceSlot slot)
     {
-        CancellationTokenSource? current = _reconnectDelayCts;
-        _reconnectDelayCts = null;
+        CancellationTokenSource? current = slot.ReconnectDelayCts;
+        slot.ReconnectDelayCts = null;
         return current;
     }
 
@@ -1149,6 +1561,22 @@ public sealed class AzureSpeechEngine : ISpeechEngine
         }
         catch (ObjectDisposedException)
         {
+        }
+    }
+
+    private static void CancelDelayCtsList(List<CancellationTokenSource> list)
+    {
+        for (int i = 0; i < list.Count; i++)
+        {
+            CancelDelayCts(list[i]);
+        }
+    }
+
+    private static void CompleteTcsList(List<TaskCompletionSource> list)
+    {
+        for (int i = 0; i < list.Count; i++)
+        {
+            list[i].TrySetResult();
         }
     }
 
@@ -1175,7 +1603,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
 
         _generationStopSignal?.TrySetResult();
 
-        if (!_speakStarted || _synthesizer is null)
+        if (!_speakStarted || _activeSpeakAdapter is null)
         {
             return Task.CompletedTask;
         }
@@ -1183,7 +1611,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
         if (_inFlightStopTask is null)
         {
             _stopDispatchedInGeneration = true;
-            ISpeechSynthesizerAdapter synthesizer = _synthesizer;
+            ISpeechSynthesizerAdapter synthesizer = _activeSpeakAdapter;
             _inFlightStopTask = InvokeStopSafeAsync(synthesizer);
         }
 
@@ -1202,9 +1630,9 @@ public sealed class AzureSpeechEngine : ISpeechEngine
         }
     }
 
-    private async Task DrainStopAndCleanupAsync(long generation, bool keepInSpeakCall)
+    private async Task DrainStopAndCleanupAsync(long generation, ResourceSlot? slot, bool keepInSpeakCall)
     {
-        ISpeechSynthesizerAdapter? faultedToDispose = null;
+        DetachedSlotCleanup? faultedCleanup = null;
         CancellationTokenSource? previousDelayCts = null;
 
         while (true)
@@ -1213,18 +1641,7 @@ public sealed class AzureSpeechEngine : ISpeechEngine
 
             lock (_sync)
             {
-                if (generation == 0)
-                {
-                    if (!keepInSpeakCall)
-                    {
-                        _inSpeakCall = false;
-                        _speakCallStopRequested = false;
-                    }
-
-                    break;
-                }
-
-                if (generation != _activeGeneration)
+                if (generation == 0 || generation != _activeGeneration)
                 {
                     if (!keepInSpeakCall)
                     {
@@ -1241,12 +1658,19 @@ public sealed class AzureSpeechEngine : ISpeechEngine
                 }
                 else
                 {
-                    bool shouldRewarm = _stopDispatchedInGeneration || _disconnectedDuringSpeak;
+                    bool shouldRewarm = _stopDispatchedInGeneration || (slot?.DisconnectedDuringSpeak ?? false);
                     _speakStarted = false;
                     _inFlightStopTask = null;
                     _generationStopSignal = null;
                     _stopDispatchedInGeneration = false;
-                    _disconnectedDuringSpeak = false;
+                    _activeSpeakSlot = null;
+                    _activeSpeakAdapter = null;
+
+                    if (slot is not null)
+                    {
+                        slot.IsInSpeakCall = false;
+                        slot.DisconnectedDuringSpeak = false;
+                    }
 
                     if (!keepInSpeakCall)
                     {
@@ -1254,20 +1678,27 @@ public sealed class AzureSpeechEngine : ISpeechEngine
                         _speakCallStopRequested = false;
                     }
 
-                    if (_synthesizerNeedsReset && _synthesizer is not null)
+                    if (slot is not null && (slot.NeedsReset || slot.IsDetached))
                     {
-                        faultedToDispose = DetachSynthesizerLocked();
-                        _synthesizerNeedsReset = false;
+                        if (_slots.TryGetValue(slot.ResourceIndex, out ResourceSlot? mapped) && ReferenceEquals(mapped, slot))
+                        {
+                            _slots.Remove(slot.ResourceIndex);
+                        }
+
+                        faultedCleanup = DetachSlotLocked(slot);
+                        slot.NeedsReset = false;
                     }
                     else if (!keepInSpeakCall
                         && !_disposed
-                        && !_backgroundReconnectSuppressed
+                        && _candidateResourceIndices.Count > 0
                         && shouldRewarm
-                        && _synthesizer is not null
-                        && _connectionState == ConnectionState.Disconnected)
+                        && slot is not null
+                        && !slot.IsDetached
+                        && slot.Adapter is not null
+                        && slot.ConnectionState == ConnectionState.Disconnected)
                     {
                         // Re-warm immediately when an SDK stop or mid-speak disconnect left the socket closed.
-                        previousDelayCts = SchedulePreconnectLocked(TimeSpan.Zero, isIdleReconnect: false);
+                        previousDelayCts = SchedulePreconnectForSlotLocked(slot, TimeSpan.Zero, isIdleReconnect: false);
                     }
 
                     break;
@@ -1288,7 +1719,10 @@ public sealed class AzureSpeechEngine : ISpeechEngine
         }
 
         CancelDelayCts(previousDelayCts);
-        DisposeAdapterSafe(faultedToDispose);
+        if (faultedCleanup.HasValue)
+        {
+            ExecuteSlotCleanup(faultedCleanup.Value, allowAsyncWaitForSdkStart: false);
+        }
     }
 
     internal static SpeechSynthesisOutcome ClassifyFailure(SynthesizerCallResult result)
@@ -1376,4 +1810,33 @@ public sealed class AzureSpeechEngine : ISpeechEngine
         Connecting = 1,
         Connected = 2,
     }
+
+    private sealed class ResourceSlot(int resourceIndex)
+    {
+        public int ResourceIndex { get; } = resourceIndex;
+        public object SdkStartLock { get; } = new();
+        public ISpeechSynthesizerAdapter? Adapter;
+        public Action? ConnectedHandler;
+        public Action? DisconnectedHandler;
+        public Task<ISpeechSynthesizerAdapter?>? CreateTask;
+        public ConnectionState ConnectionState = ConnectionState.Disconnected;
+        public bool HasConnectedBefore;
+        public long ConnectingStartedTimestamp;
+        public long LastConnectedTimestamp;
+        public TaskCompletionSource? ConnectingTcs;
+        public CancellationTokenSource? ReconnectDelayCts;
+        public int ConsecutiveRapidDisconnects;
+        public int ConsecutiveFailedPreconnects;
+        public int IdleReconnectsWithoutSpeech;
+        public bool IsInSpeakCall;
+        public bool DisconnectedDuringSpeak;
+        public bool NeedsReset;
+        public bool IsDetached;
+    }
+
+    private readonly record struct DetachedSlotCleanup(
+        ResourceSlot Slot,
+        ISpeechSynthesizerAdapter? Adapter,
+        CancellationTokenSource? DelayCts,
+        TaskCompletionSource? ConnectingTcs);
 }
