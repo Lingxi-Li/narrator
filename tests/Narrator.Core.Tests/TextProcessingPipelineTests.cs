@@ -19,7 +19,7 @@ public sealed class TextProcessingPipelineTests
     }
 
     [Fact]
-    public void Process_DefaultMarkdownRules_CleanLinksEmphasisAndPronunciation()
+    public void Process_DefaultMarkdownRules_CleanStructureAndInlineMarkup()
     {
         IReadOnlyList<CompiledTextRule> rules = LoadExampleRules();
 
@@ -38,11 +38,6 @@ public sealed class TextProcessingPipelineTests
 
             Read [the docs](https://example.com/a_(b)) and [empty link]() and ![diagram alt](https://example.com/pic.png).
             Keep `inline_code`, snake_case_name, \*literal\*, ***bold italic***, **bold**, __also bold__, ~~struck~~, *italic*, and _em_.
-            Use SAPI with care.
-
-            ```csharp
-            var hidden = 42;
-            ```
             """;
 
         string? processed = TextProcessingPipeline.Process(input, rules);
@@ -63,8 +58,6 @@ public sealed class TextProcessingPipelineTests
         Assert.Contains("Read the docs and empty link and diagram alt.", processed);
         Assert.DoesNotContain("https://example.com", processed);
         Assert.Contains("Keep inline_code, snake_case_name, \\*literal\\*, bold italic, bold, also bold, struck, italic, and em.", processed);
-        Assert.Contains("Use S A P I with care.", processed);
-        Assert.DoesNotContain("var hidden", processed);
     }
 
     [Fact]
@@ -108,7 +101,7 @@ public sealed class TextProcessingPipelineTests
         Assert.Null(TextProcessingPipeline.Process("", rules));
         Assert.Null(TextProcessingPipeline.Process("   \t\r\n  ", rules));
         Assert.Null(TextProcessingPipeline.Process("\u0001\u0002\uFFFE", rules));
-        Assert.Null(TextProcessingPipeline.Process("```python\nprint(1)\n```", rules));
+        Assert.Null(TextProcessingPipeline.Process("---\n> \n| --- | --- |", rules));
     }
 
     [Fact]

@@ -61,8 +61,9 @@ public sealed class ConfigLoaderTests
         Assert.Equal(2, result.Config.AzureSpeech.Resources.Count);
         Assert.Equal("southeastasia", result.Config.AzureSpeech.Resources[0].Region);
         Assert.Equal("eastasia", result.Config.AzureSpeech.Resources[1].Region);
-        Assert.Equal(80, result.Config.Ssml.CjkLatinBreakMs);
-        Assert.NotEmpty(result.Config.TextRules);
+        Assert.Equal(0, result.Config.Ssml.CjkLatinBreakMs);
+        Assert.Equal(5000, result.Config.Ssml.MaxChunkLength);
+        Assert.Equal(14, result.Config.TextRules.Count);
     }
 
     [Fact]

@@ -355,25 +355,11 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
     "lang": "zh-CN",
     "rate": "1.0",
     "pitch": "default",
-    "cjkLatinBreakMs": 80,
-    "maxChunkLength": 2000
+    "cjkLatinBreakMs": 0,
+    "maxChunkLength": 5000
   },
   "textProcessing": {
     "groups": [
-      {
-        "name": "Code blocks",
-        "description": "Skip fenced Markdown code blocks so long source listings are not read aloud.",
-        "enabled": true,
-        "rules": [
-          {
-            "name": "Strip fenced code blocks",
-            "pattern": "(?m)^```[^\\n]*\\n[\\s\\S]*?^```[ \\t]*$",
-            "replacement": " ",
-            "isRegex": true,
-            "enabled": true
-          }
-        ]
-      },
       {
         "name": "Markdown structure",
         "description": "Strip block-level Markdown syntax markers that carry no spoken value.",
@@ -485,21 +471,6 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
             "enabled": true
           }
         ]
-      },
-      {
-        "name": "Pronunciation",
-        "description": "Custom pronunciation overrides for acronyms and technical terms.",
-        "enabled": true,
-        "rules": [
-          {
-            "name": "Pronounce SAPI",
-            "pattern": "\\bSAPI\\b",
-            "replacement": "S A P I",
-            "isRegex": true,
-            "ignoreCase": true,
-            "enabled": true
-          }
-        ]
       }
     ]
   }
@@ -508,7 +479,6 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
 
 #### Supported Default Markdown Subset
 
-- Fenced code blocks delimited by triple backticks at line start are replaced with whitespace so long code listings are skipped.
 - Structural markers with no spoken value—blockquote prefixes (`> `), table separator rows (`|---|---|`), outer table border pipes on space-padded GFM rows (`| ... |`), horizontal rules (`---`, `***`, `___`), task list checkboxes (`- [x] `), unordered list bullets (`- `, `* `, `+ `), and heading markers (`## `)—are stripped while preserving escaped pipes (`\| literal \|`), inline operators such as `a > b`, `>50%`, `|x| > |y|`, and CLI flags like `-v`.
 - Inline links `[text](url)` and images `![alt](url)` support empty targets (`[text]()`) and one level of balanced parentheses in URLs (`[text](https://example.com/a_(b))`).
 - Nested multi-level parentheses, reference-style links, and double-backslash edge cases are outside the default regex subset and are preserved rather than corrupted.
@@ -619,7 +589,7 @@ Splitting algorithm:
    - Rejections: empty string, no modifier, duplicate modifier, unknown key, multiple keys.
 3. **`TextProcessingPipelineTests`**:
    - Ordered regex and literal rules, `ignoreCase`, `enabled: false`, regex timeout recovery.
-   - Default Markdown rules: inline links including balanced parentheses `[x](https://example.com/a_(b))` and empty targets `[x]()`, images, fenced code blocks, inline code, headings, `***bold italic***`, `**bold**`, `*italic*`, `_italic_`, preservation of `snake_case_name` and escaped `\*literal\*`, and `SAPI` -> `S A P I`.
+   - Default Markdown rules: structural markers (blockquotes, table separators and border pipes, horizontal rules, task/unordered list bullets, headings), inline links including balanced parentheses `[x](https://example.com/a_(b))` and empty targets `[x]()`, images, inline code, `***bold italic***`, `**bold**`, `__bold__`, `~~strikethrough~~`, `*italic*`, `_italic_`, and preservation of `snake_case_name` and escaped `\*literal\*`.
    - Whitespace normalization and silent no-op (`null`) for empty, whitespace-only, or emptied-after-rules inputs.
 4. **`UnicodeSanitizerTests`**:
    - Strips XML 1.0 illegal control characters (`\u0001`, `\u0000`, `\uFFFE`) and unpaired high/low surrogates while preserving valid surrogate pairs (emoji, CJK Extension B) and `\t`/`\n`/`\r`.
@@ -653,7 +623,7 @@ Splitting algorithm:
   - `AzureSpeechEngine` cancellation-before-start, disposal safety, and invalid-credentials/failure cleanup (without requiring live subscription secrets).
 - Manual end-to-end verification checklist (when running with a valid `config.json` and Windows audio output):
   - Tray-only startup with no main window and single-instance exit on second launch.
-  - Pressing hotkey with empty clipboard, whitespace clipboard, image clipboard, and code-block-only clipboard produces complete silence and no Azure call.
+  - Pressing hotkey with empty clipboard, whitespace clipboard, image clipboard, and clipboard text emptied by the configured rules (for example, `---` or `| --- | --- |`) produces complete silence and no Azure call.
   - Pressing hotkey with mixed Markdown/English/CJK clipboard speaks cleanly and pressing hotkey mid-utterance interrupts audio immediately.
   - Editing `config.json` and clicking **Reload configuration** applies new voice/rate/rules/hotkey live; clicking **Exit** terminates cleanly without leaving a ghost tray icon.
 - `git status` confirms `config.json`, `narrator.log*`, `bin/`, and `obj/` are ignored by `.gitignore`.

@@ -19,25 +19,11 @@
     "lang": "zh-CN",
     "rate": "1.0",
     "pitch": "default",
-    "cjkLatinBreakMs": 80,
-    "maxChunkLength": 2000
+    "cjkLatinBreakMs": 0,
+    "maxChunkLength": 5000
   },
   "textProcessing": {
     "groups": [
-      {
-        "name": "Code blocks",
-        "description": "Skip fenced Markdown code blocks so long source listings are not read aloud.",
-        "enabled": true,
-        "rules": [
-          {
-            "name": "Strip fenced code blocks",
-            "pattern": "(?m)^```[^\\n]*\\n[\\s\\S]*?^```[ \\t]*$",
-            "replacement": " ",
-            "isRegex": true,
-            "enabled": true
-          }
-        ]
-      },
       {
         "name": "Markdown structure",
         "description": "Strip block-level Markdown syntax markers that carry no spoken value.",
@@ -146,21 +132,6 @@
             "pattern": "(?<![*\\\\])\\*(?=\\S)([^\\n*]+?)(?<=\\S)(?<!\\\\)\\*(?!\\*)|(?<![\\w_\\\\])_(?=\\S)([^\\n_]+?)(?<=\\S)(?<!\\\\)_(?![\\w_])",
             "replacement": "$1$2",
             "isRegex": true,
-            "enabled": true
-          }
-        ]
-      },
-      {
-        "name": "Pronunciation",
-        "description": "Custom pronunciation overrides for acronyms and technical terms.",
-        "enabled": true,
-        "rules": [
-          {
-            "name": "Pronounce SAPI",
-            "pattern": "\\bSAPI\\b",
-            "replacement": "S A P I",
-            "isRegex": true,
-            "ignoreCase": true,
             "enabled": true
           }
         ]
