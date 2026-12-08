@@ -14,6 +14,14 @@ public static class HotkeyParser
 
     private static readonly Dictionary<string, uint> KeyMap = BuildKeyMap();
 
+    private static bool AllowsModifierlessKey(uint virtualKey)
+    {
+        // Allow dedicated non-typing function/utility keys (F1-F24, Pause, ScrollLock) without modifiers.
+        return (virtualKey >= 0x70 && virtualKey <= 0x87)
+            || virtualKey == 0x13
+            || virtualKey == 0x91;
+    }
+
     public static bool TryParse(string? input, out HotkeyChord chord, out string? error)
     {
         chord = default;
@@ -29,7 +37,7 @@ public static class HotkeyParser
         List<string> tokens = SplitTokens(trimmed);
         if (tokens.Count == 0)
         {
-            error = "Hotkey must contain at least one modifier and one key.";
+            error = "Hotkey must be a non-empty string.";
             return false;
         }
 
@@ -73,15 +81,15 @@ public static class HotkeyParser
             return false;
         }
 
-        if (modifiers == HotkeyModifiers.None)
-        {
-            error = $"Hotkey '{input}' must include at least one modifier (Ctrl, Shift, Alt, or Win).";
-            return false;
-        }
-
         if (!virtualKey.HasValue)
         {
             error = $"Hotkey '{input}' must include a non-modifier key.";
+            return false;
+        }
+
+        if (modifiers == HotkeyModifiers.None && !AllowsModifierlessKey(virtualKey.Value))
+        {
+            error = $"Hotkey '{input}' must include at least one modifier (Ctrl, Shift, Alt, or Win) unless using a standalone function key (F1-F24, Pause, or ScrollLock).";
             return false;
         }
 
@@ -151,6 +159,8 @@ public static class HotkeyParser
         map["Enter"] = 0x0D;
         map["Return"] = 0x0D;
         map["Pause"] = 0x13;
+        map["ScrollLock"] = 0x91;
+        map["Scroll"] = 0x91;
         map["Escape"] = 0x1B;
         map["Esc"] = 0x1B;
         map["Space"] = 0x20;

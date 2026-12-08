@@ -14,6 +14,13 @@ public sealed class HotkeyParserTests
     [InlineData("Ctrl+Alt+/", HotkeyModifiers.Control | HotkeyModifiers.Alt, 0xBFu)]
     [InlineData("Ctrl+Alt+Space", HotkeyModifiers.Control | HotkeyModifiers.Alt, 0x20u)]
     [InlineData("Ctrl+0", HotkeyModifiers.Control, (uint)'0')]
+    [InlineData("F13", HotkeyModifiers.None, 0x7Cu)]
+    [InlineData("f24", HotkeyModifiers.None, 0x87u)]
+    [InlineData("F1", HotkeyModifiers.None, 0x70u)]
+    [InlineData("Pause", HotkeyModifiers.None, 0x13u)]
+    [InlineData("ScrollLock", HotkeyModifiers.None, 0x91u)]
+    [InlineData("scroll", HotkeyModifiers.None, 0x91u)]
+    [InlineData("Ctrl+ScrollLock", HotkeyModifiers.Control, 0x91u)]
     public void TryParse_ValidChords_Succeeds(string input, HotkeyModifiers expectedModifiers, uint expectedVk)
     {
         bool ok = HotkeyParser.TryParse(input, out HotkeyChord chord, out string? error);
@@ -29,6 +36,9 @@ public sealed class HotkeyParserTests
     [InlineData("")]
     [InlineData("   ")]
     [InlineData("A")]
+    [InlineData(";")]
+    [InlineData("Space")]
+    [InlineData("Enter")]
     [InlineData("Ctrl")]
     [InlineData("Ctrl+Control+A")]
     [InlineData("Ctrl+A+B")]

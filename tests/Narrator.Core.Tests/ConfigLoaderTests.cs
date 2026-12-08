@@ -43,6 +43,7 @@ public sealed class ConfigLoaderTests
         Assert.Equal(2000, config.Ssml.MaxChunkLength);
         Assert.Equal(HotkeyModifiers.Control | HotkeyModifiers.Shift, config.Hotkey.Modifiers);
         Assert.Equal(0xBAu, config.Hotkey.VirtualKey);
+        Assert.Equal(["TscShellContainerClass"], config.HotkeyRehookWindowClasses);
         Assert.Empty(config.TextRules);
     }
 
@@ -61,6 +62,7 @@ public sealed class ConfigLoaderTests
         Assert.Equal(2, result.Config.AzureSpeech.Resources.Count);
         Assert.Equal("southeastasia", result.Config.AzureSpeech.Resources[0].Region);
         Assert.Equal("eastasia", result.Config.AzureSpeech.Resources[1].Region);
+        Assert.Equal(["TscShellContainerClass"], result.Config.HotkeyRehookWindowClasses);
         Assert.Equal(0, result.Config.Ssml.CjkLatinBreakMs);
         Assert.Equal(5000, result.Config.Ssml.MaxChunkLength);
         Assert.Equal(14, result.Config.TextRules.Count);
@@ -373,5 +375,90 @@ public sealed class ConfigLoaderTests
         ConfigLoadResult legacyResult = ConfigLoader.LoadFromJson(legacyFlatRulesJson);
         Assert.False(legacyResult.IsSuccess);
         Assert.Contains(legacyResult.Errors, e => e.Contains("rules", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void LoadFromJson_HotkeyRehookWindowClasses_SupportsEmptyCustomDeduplicationAndValidation()
+    {
+        const string emptyListJson = """
+            {
+              "azureSpeech": {
+                "region": "eastus",
+                "resources": [{ "name": "Primary", "key": "test-key" }]
+              },
+              "hotkeyRehookWindowClasses": []
+            }
+            """;
+
+        ConfigLoadResult emptyResult = ConfigLoader.LoadFromJson(emptyListJson);
+        Assert.True(emptyResult.IsSuccess, string.Join("; ", emptyResult.Errors));
+        Assert.Empty(emptyResult.Config!.HotkeyRehookWindowClasses);
+
+        const string customListJson = """
+            {
+              "azureSpeech": {
+                "region": "eastus",
+                "resources": [{ "name": "Primary", "key": "test-key" }]
+              },
+              "hotkeyRehookWindowClasses": [
+                " TscShellContainerClass ",
+                "tscshellcontainerclass",
+                "VMPlayerFrame"
+              ]
+            }
+            """;
+
+        ConfigLoadResult customResult = ConfigLoader.LoadFromJson(customListJson);
+        Assert.True(customResult.IsSuccess, string.Join("; ", customResult.Errors));
+        Assert.Equal(["TscShellContainerClass", "VMPlayerFrame"], customResult.Config!.HotkeyRehookWindowClasses);
+
+        string tooLongClass = new('A', ConfigLoader.MaxWindowClassNameLength + 1);
+        string invalidListJson = $$"""
+            {
+              "azureSpeech": {
+                "region": "eastus",
+                "resources": [{ "name": "Primary", "key": "test-key" }]
+              },
+              "hotkeyRehookWindowClasses": [
+                "",
+                null,
+                "{{tooLongClass}}"
+              ]
+            }
+            """;
+
+        ConfigLoadResult invalidResult = ConfigLoader.LoadFromJson(invalidListJson);
+        Assert.False(invalidResult.IsSuccess);
+        Assert.Contains(invalidResult.Errors, e => e.Contains("hotkeyRehookWindowClasses[0]", StringComparison.Ordinal));
+        Assert.Contains(invalidResult.Errors, e => e.Contains("hotkeyRehookWindowClasses[1]", StringComparison.Ordinal));
+        Assert.Contains(invalidResult.Errors, e => e.Contains("hotkeyRehookWindowClasses[2]", StringComparison.Ordinal));
+
+        const string explicitNullJson = """
+            {
+              "azureSpeech": {
+                "region": "eastus",
+                "resources": [{ "name": "Primary", "key": "test-key" }]
+              },
+              "hotkeyRehookWindowClasses": null
+            }
+            """;
+
+        ConfigLoadResult nullResult = ConfigLoader.LoadFromJson(explicitNullJson);
+        Assert.False(nullResult.IsSuccess);
+        Assert.Contains(nullResult.Errors, e => e.Contains("hotkeyRehookWindowClasses", StringComparison.Ordinal));
+
+        const string nonArrayJson = """
+            {
+              "azureSpeech": {
+                "region": "eastus",
+                "resources": [{ "name": "Primary", "key": "test-key" }]
+              },
+              "hotkeyRehookWindowClasses": "TscShellContainerClass"
+            }
+            """;
+
+        ConfigLoadResult nonArrayResult = ConfigLoader.LoadFromJson(nonArrayJson);
+        Assert.False(nonArrayResult.IsSuccess);
+        Assert.Contains(nonArrayResult.Errors, e => e.Contains("hotkeyRehookWindowClasses", StringComparison.Ordinal));
     }
 }

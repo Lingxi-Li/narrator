@@ -15,6 +15,9 @@
     ]
   },
   "hotkey": "Ctrl+Shift+;",
+  "hotkeyRehookWindowClasses": [
+    "TscShellContainerClass"
+  ],
   "ssml": {
     "lang": "zh-CN",
     "rate": "1.0",

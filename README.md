@@ -6,7 +6,7 @@ Narrator is a lightweight, headless Windows system tray utility written in C# (.
 
 - Runs silently in the Windows system tray with no main window, two menu actions (**Reload configuration** and **Exit**), and left-click on the tray icon as a shortcut to reload configuration.
 - Integrates directly with Azure AI Speech via `Microsoft.CognitiveServices.Speech` with configurable region, subscription key, and voice (default `zh-CN-XiaoxiaoMultilingualNeural`).
-- Uses a single standard Windows global hotkey (`RegisterHotKey`, default `Ctrl+Shift+;`) to start reading clipboard text when idle or stop playback immediately when speaking.
+- Uses a single Windows global hotkey via an observe-only low-level keyboard hook (`WH_KEYBOARD_LL`, default `Ctrl+Shift+;`) that passes all keystrokes through unchanged and starts reading clipboard text when idle or stops playback immediately when speaking.
 - Performs a silent no-op (no sound, no popup, no Azure request) when the clipboard is empty, whitespace-only, non-text, or empty after text processing.
 - Applies ordered, configurable text and regex replacement rules (including Markdown cleanup and custom pronunciations) before generating XML-safe W3C SSML with optional speech rate, pitch, and CJK/Latin boundary breaks.
 
@@ -19,17 +19,28 @@ Narrator is a lightweight, headless Windows system tray utility written in C# (.
 
 ## Setup and Running
 
-1. Build the solution:
+1. Build or publish the solution (framework-dependent `win-x64` publish to `dist\`):
 
 ```powershell
-dotnet build Narrator.sln -c Release
+dotnet publish src\Narrator.App\Narrator.App.csproj -c Release -r win-x64 --self-contained false -o dist
 ```
 
-2. Copy `src\Narrator.App\config.example.json` to `config.json` in the executable output directory (for example, `src\Narrator.App\bin\Release\net10.0-windows\config.json`).
+2. Copy `src\Narrator.App\config.example.json` to `config.json` in the executable output directory (for example, `dist\config.json`).
 3. Edit `config.json` and replace `YOUR_AZURE_SPEECH_KEY`, `region`, and any optional `hotkey`, `ssml`, or `textProcessing` settings.
 4. Launch `Narrator.exe`.
 5. Copy text to the clipboard and press `Ctrl+Shift+;` (or your configured hotkey) to start speaking, then press it again at any time to stop immediately.
 6. After editing `config.json`, left-click the tray icon (or right-click it and choose **Reload configuration**) to apply changes without restarting.
+
+## Packaging
+
+Create a portable framework-dependent zip archive directly from an existing `dist\` directory without rebuilding:
+
+```powershell
+pwsh -File scripts\package-dist.ps1
+```
+
+The script reads `dist\Narrator.deps.json` to package only the minimal runtime file set from `dist\` together with `src\Narrator.App\config.example.json` written as `config.json` inside `release\Narrator-win-x64.zip`.
+Target machines require the .NET 10 Windows Desktop Runtime (x64) and Microsoft Visual C++ Redistributable (x64).
 
 ## Configuration Reference
 
@@ -40,7 +51,8 @@ dotnet build Narrator.sln -c Release
   If a resource hits a non-transient error (quota, 403, 401, or 429), it is removed from the candidate pool and retried automatically; when the candidate pool becomes empty, the tray icon turns red and hotkey presses become silent no-ops until restart or **Reload configuration**.
 - `azureSpeech.region`: Default Azure Speech region identifier (for example, `southeastasia`); optional if every entry in `azureSpeech.resources` specifies its own `region`.
 - `azureSpeech.voiceName`: Optional neural voice name (defaults to `zh-CN-XiaoxiaoMultilingualNeural`).
-- `hotkey`: Optional global hotkey chord requiring at least one modifier (defaults to `Ctrl+Shift+;`).
+- `hotkey`: Optional global hotkey chord (defaults to `Ctrl+Shift+;`; requires at least one modifier except for standalone `F1`–`F24`, `Pause`, or `ScrollLock`).
+- `hotkeyRehookWindowClasses`: Optional array of Win32 window class names (defaults to `["TscShellContainerClass"]`) that automatically refresh `WH_KEYBOARD_LL` priority when focused so hotkeys continue working inside Remote Desktop / Windows App sessions; set to `[]` to disable.
 - `ssml.lang`: Optional BCP-47 language tag (defaults to the locale prefix of `voiceName`).
 - `ssml.rate`: Optional Azure `<prosody rate>` value: named (`default`, `x-slow`, `slow`, `medium`, `fast`, `x-fast`), relative percentage (`-50%` to `+100%`), or multiplier (`0.5` to `2.0`).
 - `ssml.pitch`: Optional Azure `<prosody pitch>` value: named, relative percentage (`-50%` to `+50%`), or signed `Hz`/`st` offset.

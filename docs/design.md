@@ -9,7 +9,7 @@ It runs solely as a Windows system tray icon with no main window and responds to
 
 - Provide a zero-window Windows tray application (`net10.0-windows`, `WinExe`, WinForms `ApplicationContext`) with **Reload configuration** and **Exit** tray menu items.
 - Integrate directly with Azure AI Speech via `Microsoft.CognitiveServices.Speech` using a configurable subscription key, region, and voice name (defaulting to `zh-CN-XiaoxiaoMultilingualNeural`).
-- Register a single configurable standard Windows global hotkey (`RegisterHotKey`, default `Ctrl+Shift+;`) that starts speaking clipboard text when idle and interrupts playback immediately when busy.
+- Register a single configurable global Windows keyboard hotkey via an observe-only pass-through low-level keyboard hook (`WH_KEYBOARD_LL`, default `Ctrl+Shift+;`) that starts speaking clipboard text when idle and interrupts playback immediately when busy, including while Remote Desktop / Windows App windows are focused.
 - Perform a silent no-op (no speech, no sound or popup, no Azure request) whenever the clipboard has no usable text, including empty, whitespace-only, non-text (images, files), or text that becomes empty after text processing and sanitization.
 - Run a configurable text processing and W3C SSML pipeline supporting ordered replacement rules, XML escaping, speech rate, pitch, and optional CJK/Latin boundary breaks.
 - Load and live-reload `config.json` from the executable directory without restarting the process.
@@ -18,7 +18,6 @@ It runs solely as a Windows system tray icon with no main window and responds to
 
 - Main application windows, configuration dialogs, or balloon/toast popups during normal operation.
 - SAPI 5, `NaturalVoiceSAPIAdapter`, or local/offline TTS fallbacks.
-- Low-level keyboard hooks (`WH_KEYBOARD_LL`).
 - Automatic background clipboard monitoring.
 
 ## 2. Technology Stack and Solution Layout
@@ -37,6 +36,8 @@ narrator/
 ├── Narrator.sln
 ├── docs/
 │   └── design.md
+├── scripts/
+│   └── package-dist.ps1
 ├── src/
 │   ├── Narrator.Core/
 │   │   ├── Narrator.Core.csproj
@@ -77,7 +78,8 @@ narrator/
 │       ├── Hotkey/
 │       │   ├── IGlobalHotkey.cs
 │       │   ├── NativeMethods.cs
-│       │   └── GlobalHotkeyWindow.cs
+│       │   ├── KeyboardHookChordMatcher.cs
+│       │   └── GlobalHotkeyHook.cs
 │       ├── Speech/
 │       │   ├── AzureResourceHealthChecker.cs
 │       │   └── AzureSpeechEngine.cs
@@ -95,7 +97,7 @@ narrator/
     │   └── PlaybackCoordinatorTests.cs
     └── Narrator.App.Tests/
         ├── Narrator.App.Tests.csproj
-        ├── GlobalHotkeyWindowTests.cs
+        ├── GlobalHotkeyHookTests.cs
         ├── TrayIconFactoryTests.cs
         ├── AzureResourceHealthCheckerTests.cs
         ├── AzureSpeechEngineTests.cs
@@ -109,10 +111,10 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
 
 ```text
 ┌───────────────────────────┐         ┌─────────────────────────────┐
-│ GlobalHotkeyWindow        │         │ NotifyIcon + ContextMenu    │
-│ Win32 RegisterHotKey      │         │ Reload configuration / Exit │
+│ GlobalHotkeyHook          │         │ NotifyIcon + ContextMenu    │
+│ Win32 WH_KEYBOARD_LL      │         │ Reload configuration / Exit │
 └─────────────┬─────────────┘         └──────────────┬──────────────┘
-              │ WM_HOTKEY (UI STA)                   │ Menu click (UI STA)
+              │ Post to UI STA                       │ Menu click (UI STA)
               ▼                                      ▼
 ┌───────────────────────────────────────────────────────────────────┐
 │ NarratorApplicationContext (UI STA thread, lifecycle gate)        │
@@ -181,7 +183,7 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
   5. If stopping times out or `_isExiting` is `true`, dispose the unused replacement engine, log the reason, leave the active engine untouched (on timeout), and abort the reload.
   6. Switch the tray icon to yellow (`Narrator - Checking (<resourceName>)`), detach and dispose the already-drained previous engine so its post-stop or idle reconnects cannot run during probing, and sequentially check all configured `azureSpeech.resources` via `AzureResourceHealthChecker`.
      If any resource fails, stop checking, dispose the unused replacement engine, unregister the hotkey, switch the tray icon to red, release `_lifecycleGate`, show the modal error dialog, and exit cleanly after confirmation.
-  7. Update hotkey registration whenever `!hotkeyWindow.IsRegistered` or the parsed `HotkeyChord` changed; if registering the new hotkey fails, attempt to restore the previous hotkey (if one was registered) and log the Win32 error code.
+  7. Re-register the global hotkey hook (`GlobalHotkeyHook.Register`) to apply any chord changes and refresh top hook-chain priority; if registration fails, attempt to restore the previous hotkey (if one was registered) and log the Win32 error code.
   8. Commit the new configuration and replacement `AzureSpeechEngine` into `PlaybackCoordinator` and trigger background `Preconnect()` on the newly active engine.
   9. In `finally`, resume playback admission (unless `_isExiting` or a fatal health-check exit is pending), re-enable the **Reload configuration** menu item on the UI thread (unless exiting/disposed/fatal exit pending), refresh the tray tooltip, and release `_lifecycleGate`.
 - **Bounded Exit flow**:
@@ -189,20 +191,24 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
   2. Compute a single total shutdown deadline (default `3 seconds`) covering `_lifecycleGate.WaitAsync(remaining)` plus `PlaybackCoordinator.StopAndWaitAsync(remaining)`.
   3. If `_lifecycleGate` is acquired and `StopAndWaitAsync` drains within the deadline, dispose the active speech engine cleanly.
   4. If either the gate acquisition or stop drain times out, log a warning and skip native speech-engine disposal so teardown never races a still-running native SDK call before process exit.
-  5. Mark `_disposed = true`, hide (`Visible = false`) and dispose `NotifyIcon`, dispose `ContextMenuStrip` and icon resources, destroy `GlobalHotkeyWindow`, and call `ExitThread()`.
+  5. Mark `_disposed = true`, hide (`Visible = false`) and dispose `NotifyIcon`, dispose `ContextMenuStrip` and icon resources, unhook and dispose `GlobalHotkeyHook`, and call `ExitThread()`.
 
-### 3.3 Global Hotkey (`GlobalHotkeyWindow` and `HotkeyParser`)
+### 3.3 Global Hotkey (`GlobalHotkeyHook`, `KeyboardHookChordMatcher`, and `HotkeyParser`)
 
-- `GlobalHotkeyWindow` derives from `System.Windows.Forms.NativeWindow` and creates a message-only window (`CreateParams.Parent = new IntPtr(-3)`, `HWND_MESSAGE`) on the UI STA thread.
-- Win32 `RegisterHotKey` and `UnregisterHotKey` (`user32.dll`) are invoked via `[LibraryImport("user32.dll", SetLastError = true)]`.
-- `MOD_NOREPEAT` (`0x4000`) is always combined with configured modifiers so holding the hotkey does not fire repeated events.
-- Default binding is `Ctrl+Shift+;` (`MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT`, virtual key `VK_OEM_1 = 0xBA`).
-- `WndProc` handles `WM_HOTKEY` (`0x0312`) for the registered hotkey ID and raises `HotkeyPressed` directly on the UI STA thread.
+- `GlobalHotkeyHook` installs a Win32 low-level keyboard hook (`SetWindowsHookExW` with `WH_KEYBOARD_LL`, `13`) via `[LibraryImport]` so the configured hotkey remains active even when Remote Desktop / Windows App sessions disable standard `RegisterHotKey` notifications.
+- The hook runs on a dedicated background thread (`NarratorHotkeyHook`) with its own Win32 `GetMessageW` loop (pre-creating its queue with `PeekMessageW` before signaling readiness and exiting cleanly via `PostThreadMessageW(WM_QUIT)` + `UnhookWindowsHookEx`), keeping the callback lock-free and isolated from UI stalls to reduce the risk of Windows removing the hook on low-level hook timeout.
+- `GlobalHotkeyHook` requires a non-null UI `SynchronizationContext` (captured from `SynchronizationContext.Current` or supplied explicitly) and marshals matched triggers asynchronously via `Post` with a monotonic registration-generation check so stale events after `Unregister`, `Register`, or `Dispose` are discarded and clipboard reads always execute on the UI STA thread.
+- `KeyboardHookChordMatcher` tracks observed modifier key-down and key-up transitions (`Left`/`Right`/generic `Ctrl`, `Shift`, `Alt`, and `Win`, seeded from `GetAsyncKeyState` on initial registration and carried across re-registration) and trigger key held state across `WM_KEYDOWN`/`WM_KEYUP` and `WM_SYSKEYDOWN`/`WM_SYSKEYUP`, ensuring exact modifier matching and repeat deduplication remain reliable even if a downstream hook swallows events.
+- The hook is strictly observe-only pass-through: it never swallows keys and never calls `SendInput`, unconditionally forwarding every event via `CallNextHookEx` so no stuck-key or modifier-masking side effects can occur.
+- Because Remote Desktop clients (`msrdc.exe` / `mstsc.exe`, class `TscShellContainerClass`) install their own swallowing `WH_KEYBOARD_LL` hook on window activation and preempt earlier hooks in Windows' LIFO chain, `GlobalHotkeyHook` optionally installs a `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` observer on the same hook thread whenever `hotkeyRehookWindowClasses` is non-empty.
+- On foreground activation, `GetClassNameW` checks whether the activated window's class matches `hotkeyRehookWindowClasses` (case-insensitive); non-matching local windows incur no timer or re-hook, while matching windows arm a coalesced 300 ms one-shot `SetTimer` that re-checks the current foreground class on expiry, swaps the `WH_KEYBOARD_LL` hook handle in place (installing the replacement handle before unhooking the previous handle while outside `GetMessageW` for zero blind gap and zero duplicate callbacks), and re-syncs tracked modifier state from `GetAsyncKeyState` (while preserving trigger held state for repeat deduplication) to recover any modifier key-up swallowed during `Alt+Tab` activation.
+- Because Narrator runs at standard user privilege, Windows UIPI still prevents low-level hooks from intercepting keystrokes directed to elevated (administrator) foreground windows.
+- Default binding is `Ctrl+Shift+;` (`HotkeyModifiers.Control | HotkeyModifiers.Shift`, virtual key `VK_OEM_1 = 0xBA`).
 - `HotkeyParser.TryParse(string input, out HotkeyChord chord, out string? error)`:
   - Splits tokens on `+` while supporting a literal trailing `+` key (such as `Ctrl+Shift++`) and named aliases (`Plus`, `OemPlus`).
   - Modifiers (case-insensitive): `Ctrl`/`Control`, `Shift`, `Alt`, `Win`/`Windows`.
-  - Requires at least one modifier and rejects duplicate modifiers.
-  - Supported keys (case-insensitive): `A`–`Z`, `0`–`9`, `F1`–`F24`, navigation/editing keys (`Space`, `Enter`/`Return`, `Tab`, `Backspace`, `Insert`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, `Up`, `Down`, `Left`, `Right`, `Pause`, `Escape`), and OEM punctuation (`;`/`Semicolon`/`Oem1`, `=`/`Equals`/`Plus`/`OemPlus`, `,`/`Comma`/`OemComma`, `-`/`Minus`/`OemMinus`, `.`/`Period`/`OemPeriod`, `/`/`Slash`/`Oem2`, `` ` ``/`Backtick`/`OemTilde`/`Oem3`, `[`/`OemOpenBrackets`/`Oem4`, `\`/`Backslash`/`Oem5`, `]`/`OemCloseBrackets`/`Oem6`, `'`/`Quote`/`Oem7`).
+  - Requires at least one modifier for regular typing/navigation keys, while allowing standalone non-typing function/utility keys (`F1`–`F24`, `Pause`, and `ScrollLock`/`Scroll`) without modifiers; always rejects duplicate modifiers.
+  - Supported keys (case-insensitive): `A`–`Z`, `0`–`9`, `F1`–`F24`, navigation/editing/utility keys (`Space`, `Enter`/`Return`, `Tab`, `Backspace`, `Insert`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, `Up`, `Down`, `Left`, `Right`, `Pause`, `ScrollLock`/`Scroll`, `Escape`), and OEM punctuation (`;`/`Semicolon`/`Oem1`, `=`/`Equals`/`Plus`/`OemPlus`, `,`/`Comma`/`OemComma`, `-`/`Minus`/`OemMinus`, `.`/`Period`/`OemPeriod`, `/`/`Slash`/`Oem2`, `` ` ``/`Backtick`/`OemTilde`/`Oem3`, `[`/`OemOpenBrackets`/`Oem4`, `\`/`Backslash`/`Oem5`, `]`/`OemCloseBrackets`/`Oem6`, `'`/`Quote`/`Oem7`).
   - Rejects empty input, missing key, multiple non-modifier keys, or unknown tokens.
 
 ### 3.4 Clipboard Reading (`WinFormsClipboardReader`)
@@ -329,7 +335,7 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
 
 - Runtime configuration path: `Path.Combine(AppContext.BaseDirectory, "config.json")`.
 - Template file: `src/Narrator.App/config.example.json` (copied to the build output directory with placeholder key `YOUR_AZURE_SPEECH_KEY`).
-- `.gitignore` excludes `config.json`, `narrator.log*`, `bin/`, and `obj/` so credentials and local logs are never committed.
+- `.gitignore` excludes `config.json`, `narrator.log*`, `bin/`, `obj/`, `dist/`, and `release/` so credentials, local logs, and local build/package outputs are never committed.
 
 ### 4.2 Example Configuration (`config.example.json`)
 
@@ -351,6 +357,9 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
     ]
   },
   "hotkey": "Ctrl+Shift+;",
+  "hotkeyRehookWindowClasses": [
+    "TscShellContainerClass"
+  ],
   "ssml": {
     "lang": "zh-CN",
     "rate": "1.0",
@@ -494,6 +503,7 @@ Deserialization uses `System.Text.Json` with `PropertyNameCaseInsensitive = true
 | `azureSpeech.region` | Conditional | — | Optional default ASCII alphanumeric/hyphen Azure region identifier (`^[a-zA-Z0-9-]+$`); required unless every entry in `azureSpeech.resources` specifies its own `region`. |
 | `azureSpeech.voiceName` | No | `"zh-CN-XiaoxiaoMultilingualNeural"` | Non-empty, max length 256, no whitespace, no XML-invalid control characters, and no unpaired UTF-16 surrogates (allows Azure voice names containing `:`, e.g., `en-US-Ava:DragonHDLatestNeural`; XML attribute serialization provides escaping). |
 | `hotkey` | No | `"Ctrl+Shift+;"` | Must parse via `HotkeyParser`. |
+| `hotkeyRehookWindowClasses` | No | `["TscShellContainerClass"]` | Optional array of Win32 window class names (case-insensitive, deduplicated, each non-empty and `<= 256` chars) whose foreground activation triggers a debounced in-place `WH_KEYBOARD_LL` re-hook to stay ahead of focus-hooking clients such as Windows App / Remote Desktop (`msrdc.exe`/`mstsc.exe`); set to `[]` to disable foreground re-hooking. |
 | `ssml.lang` | No | First two `-`-separated tokens of `voiceName` (e.g., `zh-CN`), fallback `"zh-CN"` | Valid BCP-47-like language tag (`^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$`), max length 64. |
 | `ssml.rate` | No | `"1.0"` | Azure-supported `<prosody rate>`: named (`default`, `x-slow`, `slow`, `medium`, `fast`, `x-fast`), relative percentage in `[-50%, +100%]` (per Azure's contract, `+` is optional so `"50%"` means `+50%` / 1.5x and `"100%"` means `+100%` / 2.0x), or positive decimal multiplier in `[0.5, 2.0]`. |
 | `ssml.pitch` | No | `"default"` | Azure-supported `<prosody pitch>`: named (`default`, `x-low`, `low`, `medium`, `high`, `x-high`), relative percentage in `[-50%, +50%]`, or signed Hz/semitone offset (`^[+-]\d+(\.\d+)?(Hz\|st)$`). |
@@ -585,8 +595,8 @@ Splitting algorithm:
    - Validation of Azure `rate` semantics: accepts `"-50%"`, `"0%"`, `"50%"`, `"+100%"`, `"0.5"`, `"2.0"`; rejects `"-51%"`, `"101%"`, `"+150%"`, `"0.4"`, `"2.1"`.
    - Validation failures: missing/placeholder key, invalid region, invalid hotkey, invalid regex, invalid `pitch`, out-of-range `cjkLatinBreakMs`/`maxChunkLength`.
 2. **`HotkeyParserTests`**:
-   - Default `Ctrl+Shift+;`, modifier aliases, case insensitivity, OEM punctuation including literal `+`, function keys, alphanumeric keys.
-   - Rejections: empty string, no modifier, duplicate modifier, unknown key, multiple keys.
+   - Default `Ctrl+Shift+;`, modifier aliases, case insensitivity, OEM punctuation including literal `+`, function keys, alphanumeric keys, and standalone non-typing function/utility keys (`F1`–`F24`, `Pause`, `ScrollLock`/`Scroll`).
+   - Rejections: empty string, modifierless typing/navigation keys (such as `A`, `;`, `Space`, `Enter`), duplicate modifier, unknown key, multiple keys.
 3. **`TextProcessingPipelineTests`**:
    - Ordered regex and literal rules, `ignoreCase`, `enabled: false`, regex timeout recovery.
    - Default Markdown rules: structural markers (blockquotes, table separators and border pipes, horizontal rules, task/unordered list bullets, headings), inline links including balanced parentheses `[x](https://example.com/a_(b))` and empty targets `[x]()`, images, inline code, `***bold italic***`, `**bold**`, `__bold__`, `~~strikethrough~~`, `*italic*`, `_italic_`, and preservation of `snake_case_name` and escaped `\*literal\*`.
@@ -616,7 +626,7 @@ Splitting algorithm:
 
 - `dotnet build Narrator.sln` succeeds with zero warnings and zero errors.
 - `dotnet test Narrator.sln` passes all unit tests and automated Windows integration tests:
-  - `GlobalHotkeyWindow` real Win32 `RegisterHotKey`/`UnregisterHotKey` registration, duplicate conflict detection, and recovery on Windows.
+  - `KeyboardHookChordMatcher` and `GlobalHotkeyHook` exact modifier matching, key-repeat deduplication, pass-through preservation, Win32 `WH_KEYBOARD_LL` install/re-install/uninstall lifecycle, and UI STA thread marshaling on Windows.
   - `TrayIconFactory` icon generation (blue idle, green speaking, yellow checking, red error) and clean disposal without handle leaks.
   - `AzureResourceHealthChecker` sequential empty-`<voice>` SSML probing, deterministic fail-fast stop on `401`/`403`/`429`/`400`, transient backoff retries on `408`/`5xx`/network/timeout, and cancellation propagation.
   - `NarratorApplicationContext` yellow checking icon, hotkey/reload/preconnect blocking during health check, red icon + fatal error dialog + clean exit on startup or reload failure, and clean cancellation on **Exit**.

@@ -8,6 +8,7 @@ public sealed class AppConfig
     public const string DefaultVoiceName = "zh-CN-XiaoxiaoMultilingualNeural";
     public const string DefaultLanguage = "zh-CN";
     public const string DefaultHotkey = "Ctrl+Shift+;";
+    public static readonly IReadOnlyList<string> DefaultHotkeyRehookWindowClasses = ["TscShellContainerClass"];
     public const string DefaultRate = "1.0";
     public const string DefaultPitch = "default";
     public const int DefaultCjkLatinBreakMs = 0;
@@ -16,6 +17,7 @@ public sealed class AppConfig
 
     public required AzureSpeechConfig AzureSpeech { get; init; }
     public required HotkeyChord Hotkey { get; init; }
+    public IReadOnlyList<string> HotkeyRehookWindowClasses { get; init; } = DefaultHotkeyRehookWindowClasses;
     public required SsmlConfig Ssml { get; init; }
     public required IReadOnlyList<CompiledTextRule> TextRules { get; init; }
 }

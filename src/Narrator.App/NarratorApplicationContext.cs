@@ -40,6 +40,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
 
     private AppConfig? _activeConfig;
     private ISpeechEngine? _activeEngine;
+    private IReadOnlyList<string>? _registeredRehookWindowClasses;
     private bool _isCheckingResources;
     private string? _checkingResourceName;
     private ResourceHealthCheckResult? _healthCheckFailure;
@@ -53,7 +54,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
             configPath,
             logger,
             new WinFormsClipboardReader(logger),
-            new GlobalHotkeyWindow(),
+            new GlobalHotkeyHook(logger),
             static (cfg, log) => new AzureSpeechEngine(cfg, log),
             DefaultReloadStopTimeout,
             DefaultExitTotalTimeout,
@@ -237,15 +238,17 @@ public sealed class NarratorApplicationContext : ApplicationContext
                 _coordinator.Configure(_activeConfig, _activeEngine);
                 _activeEngine.Preconnect();
 
-                if (!_hotkeyWindow.Register(_activeConfig.Hotkey, out int win32Error))
+                if (!_hotkeyWindow.Register(_activeConfig.Hotkey, out int win32Error, _activeConfig.HotkeyRehookWindowClasses))
                 {
+                    _registeredRehookWindowClasses = null;
                     _logger.Error(
                         $"Failed to register global hotkey '{_activeConfig.Hotkey.DisplayText}' (Win32 error {win32Error}).");
                 }
                 else
                 {
+                    _registeredRehookWindowClasses = _activeConfig.HotkeyRehookWindowClasses;
                     _logger.Info(
-                        $"Narrator started. Voice='{_activeConfig.AzureSpeech.VoiceName}', ResourceCount={_activeConfig.AzureSpeech.Resources.Count}, Hotkey='{_activeConfig.Hotkey.DisplayText}'.");
+                        $"Narrator started. Voice='{_activeConfig.AzureSpeech.VoiceName}', ResourceCount={_activeConfig.AzureSpeech.Resources.Count}, Hotkey='{_activeConfig.Hotkey.DisplayText}', RehookClasses={_activeConfig.HotkeyRehookWindowClasses.Count}.");
                 }
             }
         }
@@ -451,6 +454,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
                 _healthCheckFailure = healthResult;
                 _pendingFatalExit = true;
                 fatalFailure = healthResult;
+                _registeredRehookWindowClasses = null;
                 _hotkeyWindow.Unregister();
                 UpdateTrayStatusOnUiThread();
             }
@@ -460,32 +464,33 @@ public sealed class NarratorApplicationContext : ApplicationContext
                 _checkingResourceName = null;
                 _healthCheckFailure = null;
 
-                // Update hotkey registration if missing or changed; restore previous binding on failure.
+                // Re-register the hotkey hook on every committed reload to apply chord/rehook updates
+                // and restore top hook-chain priority; restore previous binding on failure.
                 HotkeyChord? previousChord = _hotkeyWindow.CurrentChord;
+                IReadOnlyList<string>? previousRehookClasses = _registeredRehookWindowClasses;
                 bool wasRegistered = _hotkeyWindow.IsRegistered;
-                bool needHotkeyUpdate = !wasRegistered
-                    || !previousChord.HasValue
-                    || previousChord.Value.Modifiers != newConfig.Hotkey.Modifiers
-                    || previousChord.Value.VirtualKey != newConfig.Hotkey.VirtualKey;
 
-                if (needHotkeyUpdate)
+                if (_hotkeyWindow.Register(newConfig.Hotkey, out int win32Error, newConfig.HotkeyRehookWindowClasses))
                 {
-                    if (!_hotkeyWindow.Register(newConfig.Hotkey, out int win32Error))
-                    {
-                        _logger.Error(
-                            $"Failed to register reloaded hotkey '{newConfig.Hotkey.DisplayText}' (Win32 error {win32Error}).");
+                    _registeredRehookWindowClasses = newConfig.HotkeyRehookWindowClasses;
+                }
+                else
+                {
+                    _registeredRehookWindowClasses = null;
+                    _logger.Error(
+                        $"Failed to register reloaded hotkey '{newConfig.Hotkey.DisplayText}' (Win32 error {win32Error}).");
 
-                        if (wasRegistered && previousChord.HasValue)
+                    if (wasRegistered && previousChord.HasValue)
+                    {
+                        if (_hotkeyWindow.Register(previousChord.Value, out int restoreError, previousRehookClasses))
                         {
-                            if (_hotkeyWindow.Register(previousChord.Value, out int restoreError))
-                            {
-                                _logger.Warn($"Restored previous hotkey '{previousChord.Value.DisplayText}'.");
-                            }
-                            else
-                            {
-                                _logger.Error(
-                                    $"Failed to restore previous hotkey '{previousChord.Value.DisplayText}' (Win32 error {restoreError}).");
-                            }
+                            _registeredRehookWindowClasses = previousRehookClasses;
+                            _logger.Warn($"Restored previous hotkey '{previousChord.Value.DisplayText}'.");
+                        }
+                        else
+                        {
+                            _logger.Error(
+                                $"Failed to restore previous hotkey '{previousChord.Value.DisplayText}' (Win32 error {restoreError}).");
                         }
                     }
                 }
@@ -498,7 +503,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
                 _activeEngine.Preconnect();
 
                 _logger.Info(
-                    $"Configuration reloaded. Voice='{_activeConfig.AzureSpeech.VoiceName}', ResourceCount={_activeConfig.AzureSpeech.Resources.Count}, Hotkey='{_activeConfig.Hotkey.DisplayText}'.");
+                    $"Configuration reloaded. Voice='{_activeConfig.AzureSpeech.VoiceName}', ResourceCount={_activeConfig.AzureSpeech.Resources.Count}, Hotkey='{_activeConfig.Hotkey.DisplayText}', RehookClasses={_activeConfig.HotkeyRehookWindowClasses.Count}.");
             }
         }
         catch (OperationCanceledException) when (_isExiting || _disposed || shutdownToken.IsCancellationRequested)

@@ -1387,6 +1387,109 @@ public sealed class NarratorApplicationContextTests
                 Assert.Same(createdEngines[1], context.ActiveEngine);
                 Assert.Equal("key-v2", context.ActiveConfig!.AzureSpeech.Resources[0].Key);
                 Assert.Equal("eastus", context.ActiveConfig!.AzureSpeech.Resources[0].Region);
+                Assert.Equal(["TscShellContainerClass"], hotkey.CurrentRehookWindowClasses);
+            });
+        }
+        finally
+        {
+            File.Delete(configPath);
+        }
+    }
+
+    [Fact]
+    public void Reload_PropagatesCustomHotkeyRehookWindowClasses_AndRestoresPreviousOnHotkeyFailure()
+    {
+        string configPath = Path.Combine(Path.GetTempPath(), $"narrator-test-{Guid.NewGuid():N}.json");
+        File.WriteAllText(
+            configPath,
+            """
+            {
+              "azureSpeech": {
+                "region": "southeastasia",
+                "resources": [{ "name": "Primary", "key": "key-v1" }]
+              },
+              "hotkey": "Ctrl+Shift+;",
+              "hotkeyRehookWindowClasses": ["TscShellContainerClass", "VMPlayerFrame"]
+            }
+            """);
+        try
+        {
+            RunOnWinFormsStaThread(async () =>
+            {
+                var hotkey = new FakeGlobalHotkey
+                {
+                    FailPredicate = chord => chord.VirtualKey == 0x78u, // Fail F9
+                };
+
+                using var context = new NarratorApplicationContext(
+                    configPath,
+                    NullAppLogger.Instance,
+                    new StubClipboardReader("hello"),
+                    hotkey,
+                    (_, _) => new StubSpeechEngine(),
+                    reloadStopTimeout: TimeSpan.FromSeconds(1),
+                    exitTotalTimeout: TimeSpan.FromSeconds(1));
+
+                Assert.Equal(["TscShellContainerClass", "VMPlayerFrame"], hotkey.CurrentRehookWindowClasses);
+
+                // Reload #1 with empty rehook classes and failing hotkey restores previous chord & classes.
+                File.WriteAllText(
+                    configPath,
+                    """
+                    {
+                      "azureSpeech": {
+                        "region": "southeastasia",
+                        "resources": [{ "name": "Primary", "key": "key-v2" }]
+                      },
+                      "hotkey": "Alt+F9",
+                      "hotkeyRehookWindowClasses": []
+                    }
+                    """);
+
+                await context.ReloadConfigurationAsync();
+
+                Assert.Equal("Ctrl+Shift+;", hotkey.CurrentChord!.Value.DisplayText);
+                Assert.Equal(["TscShellContainerClass", "VMPlayerFrame"], hotkey.CurrentRehookWindowClasses);
+
+                // Reload #2 with another failing hotkey must still restore the actually registered classes
+                // (not Reload #1's failed config classes).
+                File.WriteAllText(
+                    configPath,
+                    """
+                    {
+                      "azureSpeech": {
+                        "region": "southeastasia",
+                        "resources": [{ "name": "Primary", "key": "key-v2b" }]
+                      },
+                      "hotkey": "Alt+F9",
+                      "hotkeyRehookWindowClasses": ["OtherClass"]
+                    }
+                    """);
+
+                await context.ReloadConfigurationAsync();
+
+                Assert.Equal("Ctrl+Shift+;", hotkey.CurrentChord!.Value.DisplayText);
+                Assert.Equal(["TscShellContainerClass", "VMPlayerFrame"], hotkey.CurrentRehookWindowClasses);
+
+                // Reload with valid hotkey applies empty rehook classes.
+                File.WriteAllText(
+                    configPath,
+                    """
+                    {
+                      "azureSpeech": {
+                        "region": "southeastasia",
+                        "resources": [{ "name": "Primary", "key": "key-v3" }]
+                      },
+                      "hotkey": "F13",
+                      "hotkeyRehookWindowClasses": []
+                    }
+                    """);
+
+                await context.ReloadConfigurationAsync();
+
+                Assert.Equal("F13", hotkey.CurrentChord!.Value.DisplayText);
+                Assert.NotNull(hotkey.CurrentRehookWindowClasses);
+                Assert.Empty(hotkey.CurrentRehookWindowClasses!);
             });
         }
         finally
@@ -1467,21 +1570,24 @@ public sealed class NarratorApplicationContextTests
         public event EventHandler? HotkeyPressed;
         public bool IsRegistered { get; private set; }
         public HotkeyChord? CurrentChord { get; private set; }
+        public IReadOnlyList<string>? CurrentRehookWindowClasses { get; private set; }
         public Func<HotkeyChord, bool>? FailPredicate { get; set; }
 
-        public bool Register(HotkeyChord chord, out int win32Error)
+        public bool Register(HotkeyChord chord, out int win32Error, IReadOnlyList<string>? rehookWindowClasses = null)
         {
             if (FailPredicate?.Invoke(chord) == true)
             {
                 win32Error = 1409; // ERROR_HOTKEY_ALREADY_REGISTERED
                 IsRegistered = false;
                 CurrentChord = null;
+                CurrentRehookWindowClasses = null;
                 return false;
             }
 
             win32Error = 0;
             IsRegistered = true;
             CurrentChord = chord;
+            CurrentRehookWindowClasses = rehookWindowClasses;
             return true;
         }
 
@@ -1489,6 +1595,7 @@ public sealed class NarratorApplicationContextTests
         {
             IsRegistered = false;
             CurrentChord = null;
+            CurrentRehookWindowClasses = null;
         }
 
         public void RaisePressed() => HotkeyPressed?.Invoke(this, EventArgs.Empty);

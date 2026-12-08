@@ -12,6 +12,7 @@ public static class ConfigLoader
 {
     public const int MaxVoiceNameLength = 256;
     public const int MaxLangLength = 64;
+    public const int MaxWindowClassNameLength = 256;
     public const int MaxEnvelopeUtf8Bytes = 4096;
     public static readonly TimeSpan RegexMatchTimeout = TimeSpan.FromMilliseconds(200);
 
@@ -180,6 +181,58 @@ public static class ConfigLoader
             errors.Add(hotkeyError ?? "Invalid hotkey.");
         }
 
+        IReadOnlyList<string> hotkeyRehookWindowClasses;
+        if (raw.HotkeyRehookWindowClasses.ValueKind == JsonValueKind.Undefined)
+        {
+            hotkeyRehookWindowClasses = AppConfig.DefaultHotkeyRehookWindowClasses;
+        }
+        else if (raw.HotkeyRehookWindowClasses.ValueKind != JsonValueKind.Array)
+        {
+            errors.Add("hotkeyRehookWindowClasses must be an array of window class names (use [] to disable).");
+            hotkeyRehookWindowClasses = [];
+        }
+        else
+        {
+            JsonElement arrayElement = raw.HotkeyRehookWindowClasses;
+            var validatedClasses = new List<string>(arrayElement.GetArrayLength());
+            var seenClasses = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            int i = 0;
+            foreach (JsonElement item in arrayElement.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.String)
+                {
+                    errors.Add($"hotkeyRehookWindowClasses[{i}] must be a non-empty window class name string.");
+                    i++;
+                    continue;
+                }
+
+                string trimmedClassName = item.GetString()?.Trim() ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(trimmedClassName))
+                {
+                    errors.Add($"hotkeyRehookWindowClasses[{i}] must be a non-empty window class name.");
+                    i++;
+                    continue;
+                }
+
+                if (trimmedClassName.Length > MaxWindowClassNameLength)
+                {
+                    errors.Add($"hotkeyRehookWindowClasses[{i}] exceeds maximum length of {MaxWindowClassNameLength} characters.");
+                    i++;
+                    continue;
+                }
+
+                if (seenClasses.Add(trimmedClassName))
+                {
+                    validatedClasses.Add(trimmedClassName);
+                }
+
+                i++;
+            }
+
+            hotkeyRehookWindowClasses = validatedClasses;
+        }
+
         // SSML settings
         string lang = string.IsNullOrWhiteSpace(raw.Ssml?.Lang)
             ? DeriveLanguageFromVoice(voiceName)
@@ -328,6 +381,7 @@ public static class ConfigLoader
                 VoiceName = voiceName,
             },
             Hotkey = hotkeyChord,
+            HotkeyRehookWindowClasses = hotkeyRehookWindowClasses,
             Ssml = new SsmlConfig
             {
                 Lang = lang,
@@ -505,6 +559,7 @@ public static class ConfigLoader
     {
         public RawAzureSpeechConfig? AzureSpeech { get; set; }
         public string? Hotkey { get; set; }
+        public JsonElement HotkeyRehookWindowClasses { get; set; }
         public RawSsmlConfig? Ssml { get; set; }
         public RawTextProcessingConfig? TextProcessing { get; set; }
     }
