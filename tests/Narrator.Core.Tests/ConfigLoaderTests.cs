@@ -58,14 +58,16 @@ public sealed class ConfigLoaderTests
         ConfigLoadResult result = ConfigLoader.LoadFromJson(json);
 
         Assert.True(result.IsSuccess, string.Join("; ", result.Errors));
-        Assert.Equal("zh-CN-Xiaoxiao2:DragonHDFlashLatestNeural", result.Config!.AzureSpeech.VoiceName);
+        Assert.Equal("zh-CN-Xiaochen:DragonHDFlashLatestNeural", result.Config!.AzureSpeech.VoiceName);
         Assert.Equal(2, result.Config.AzureSpeech.Resources.Count);
         Assert.Equal("southeastasia", result.Config.AzureSpeech.Resources[0].Region);
         Assert.Equal("eastasia", result.Config.AzureSpeech.Resources[1].Region);
+        Assert.Equal(HotkeyModifiers.None, result.Config.Hotkey.Modifiers);
+        Assert.Equal(0x7Cu, result.Config.Hotkey.VirtualKey);
         Assert.Equal(["TscShellContainerClass"], result.Config.HotkeyRehookWindowClasses);
         Assert.Equal(0, result.Config.Ssml.CjkLatinBreakMs);
         Assert.Equal(5000, result.Config.Ssml.MaxChunkLength);
-        Assert.Equal(14, result.Config.TextRules.Count);
+        Assert.Equal(16, result.Config.TextRules.Count);
     }
 
     [Fact]

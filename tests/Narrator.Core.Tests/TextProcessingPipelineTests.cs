@@ -38,6 +38,7 @@ public sealed class TextProcessingPipelineTests
 
             Read [the docs](https://example.com/a_(b)) and [empty link]() and ![diagram alt](https://example.com/pic.png).
             Keep `inline_code`, snake_case_name, \*literal\*, ***bold italic***, **bold**, __also bold__, ~~struck~~, *italic*, and _em_.
+            Speak `<prosody>`, <region>, and Task<string> without angle brackets, while keeping a < b && c > d and \<tag\> literal.
             """;
 
         string? processed = TextProcessingPipeline.Process(input, rules);
@@ -58,6 +59,7 @@ public sealed class TextProcessingPipelineTests
         Assert.Contains("Read the docs and empty link and diagram alt.", processed);
         Assert.DoesNotContain("https://example.com", processed);
         Assert.Contains("Keep inline_code, snake_case_name, \\*literal\\*, bold italic, bold, also bold, struck, italic, and em.", processed);
+        Assert.Contains("Speak prosody, region, and Task string without angle brackets, while keeping a < b && c > d and \\<tag\\> literal.", processed);
     }
 
     [Fact]

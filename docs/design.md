@@ -343,7 +343,7 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
 {
   "azureSpeech": {
     "region": "southeastasia",
-    "voiceName": "zh-CN-Xiaoxiao2:DragonHDFlashLatestNeural",
+    "voiceName": "zh-CN-Xiaochen:DragonHDFlashLatestNeural",
     "resources": [
       {
         "name": "SoutheastAsia",
@@ -356,7 +356,7 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
       }
     ]
   },
-  "hotkey": "Ctrl+Shift+;",
+  "hotkey": "F13",
   "hotkeyRehookWindowClasses": [
     "TscShellContainerClass"
   ],
@@ -369,6 +369,27 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
   },
   "textProcessing": {
     "groups": [
+      {
+        "name": "Fine tuning",
+        "description": "Fine-tuned spoken text adjustments applied before Markdown cleanup.",
+        "enabled": true,
+        "rules": [
+          {
+            "name": "Strip generic angle brackets with space",
+            "pattern": "(?<!\\\\)(?<=\\w)<([^\\s<>`\\\\]+)>",
+            "replacement": " $1",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip angle brackets",
+            "pattern": "(?<!\\\\)<([^\\s<>`\\\\]+)>",
+            "replacement": "$1",
+            "isRegex": true,
+            "enabled": true
+          }
+        ]
+      },
       {
         "name": "Markdown structure",
         "description": "Strip block-level Markdown syntax markers that carry no spoken value.",
@@ -488,6 +509,7 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
 
 #### Supported Default Markdown Subset
 
+- Fine-tuning angle-bracket rules strip whitespace-free angle brackets such as `<prosody>` -> `prosody` and generics such as `Task<string>` -> `Task string`, while preserving comparison expressions (`a < b && c > d`), attribute-bearing tags with spaces (`<prosody rate="1.0">`), and escaped brackets (`\<tag\>`).
 - Structural markers with no spoken value—blockquote prefixes (`> `), table separator rows (`|---|---|`), outer table border pipes on space-padded GFM rows (`| ... |`), horizontal rules (`---`, `***`, `___`), task list checkboxes (`- [x] `), unordered list bullets (`- `, `* `, `+ `), and heading markers (`## `)—are stripped while preserving escaped pipes (`\| literal \|`), inline operators such as `a > b`, `>50%`, `|x| > |y|`, and CLI flags like `-v`.
 - Inline links `[text](url)` and images `![alt](url)` support empty targets (`[text]()`) and one level of balanced parentheses in URLs (`[text](https://example.com/a_(b))`).
 - Nested multi-level parentheses, reference-style links, and double-backslash edge cases are outside the default regex subset and are preserved rather than corrupted.
@@ -599,7 +621,7 @@ Splitting algorithm:
    - Rejections: empty string, modifierless typing/navigation keys (such as `A`, `;`, `Space`, `Enter`), duplicate modifier, unknown key, multiple keys.
 3. **`TextProcessingPipelineTests`**:
    - Ordered regex and literal rules, `ignoreCase`, `enabled: false`, regex timeout recovery.
-   - Default Markdown rules: structural markers (blockquotes, table separators and border pipes, horizontal rules, task/unordered list bullets, headings), inline links including balanced parentheses `[x](https://example.com/a_(b))` and empty targets `[x]()`, images, inline code, `***bold italic***`, `**bold**`, `__bold__`, `~~strikethrough~~`, `*italic*`, `_italic_`, and preservation of `snake_case_name` and escaped `\*literal\*`.
+   - Default Markdown and fine-tuning rules: angle-bracket cleanup (`<prosody>`, `Task<string>`, preserving comparisons and escaped `\<tag\>`), structural markers (blockquotes, table separators and border pipes, horizontal rules, task/unordered list bullets, headings), inline links including balanced parentheses `[x](https://example.com/a_(b))` and empty targets `[x]()`, images, inline code, `***bold italic***`, `**bold**`, `__bold__`, `~~strikethrough~~`, `*italic*`, `_italic_`, and preservation of `snake_case_name` and escaped `\*literal\*`.
    - Whitespace normalization and silent no-op (`null`) for empty, whitespace-only, or emptied-after-rules inputs.
 4. **`UnicodeSanitizerTests`**:
    - Strips XML 1.0 illegal control characters (`\u0001`, `\u0000`, `\uFFFE`) and unpaired high/low surrogates while preserving valid surrogate pairs (emoji, CJK Extension B) and `\t`/`\n`/`\r`.

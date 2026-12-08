@@ -1,7 +1,7 @@
 {
   "azureSpeech": {
     "region": "southeastasia",
-    "voiceName": "zh-CN-Xiaoxiao2:DragonHDFlashLatestNeural",
+    "voiceName": "zh-CN-Xiaochen:DragonHDFlashLatestNeural",
     "resources": [
       {
         "name": "SoutheastAsia",
@@ -14,7 +14,7 @@
       }
     ]
   },
-  "hotkey": "Ctrl+Shift+;",
+  "hotkey": "F13",
   "hotkeyRehookWindowClasses": [
     "TscShellContainerClass"
   ],
@@ -27,6 +27,27 @@
   },
   "textProcessing": {
     "groups": [
+      {
+        "name": "Fine tuning",
+        "description": "Fine-tuned spoken text adjustments applied before Markdown cleanup.",
+        "enabled": true,
+        "rules": [
+          {
+            "name": "Strip generic angle brackets with space",
+            "pattern": "(?<!\\\\)(?<=\\w)<([^\\s<>`\\\\]+)>",
+            "replacement": " $1",
+            "isRegex": true,
+            "enabled": true
+          },
+          {
+            "name": "Strip angle brackets",
+            "pattern": "(?<!\\\\)<([^\\s<>`\\\\]+)>",
+            "replacement": "$1",
+            "isRegex": true,
+            "enabled": true
+          }
+        ]
+      },
       {
         "name": "Markdown structure",
         "description": "Strip block-level Markdown syntax markers that carry no spoken value.",

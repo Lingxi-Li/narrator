@@ -28,7 +28,7 @@ dotnet publish src\Narrator.App\Narrator.App.csproj -c Release -r win-x64 --self
 2. Copy `src\Narrator.App\config.example.json` to `config.json` in the executable output directory (for example, `dist\config.json`).
 3. Edit `config.json` and replace `YOUR_AZURE_SPEECH_KEY`, `region`, and any optional `hotkey`, `ssml`, or `textProcessing` settings.
 4. Launch `Narrator.exe`.
-5. Copy text to the clipboard and press `Ctrl+Shift+;` (or your configured hotkey) to start speaking, then press it again at any time to stop immediately.
+5. Copy text to the clipboard and press `F13` (or your configured hotkey) to start speaking, then press it again at any time to stop immediately.
 6. After editing `config.json`, left-click the tray icon (or right-click it and choose **Reload configuration**) to apply changes without restarting.
 
 ## Packaging
