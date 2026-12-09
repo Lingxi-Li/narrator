@@ -20,6 +20,12 @@ internal static partial class NativeMethods
 
     internal const uint PmNoRemove = 0x0000;
 
+    internal const uint MbYesNoCancel = 0x00000003;
+    internal const uint MbIconError = 0x00000010;
+    internal const uint MbSetForeground = 0x00010000;
+    internal const int IdYes = 6;
+    internal const int IdNo = 7;
+
     internal const int VkShift = 0x10;
     internal const int VkControl = 0x11;
     internal const int VkMenu = 0x12;
@@ -64,6 +70,38 @@ internal static partial class NativeMethods
         public int PtX;
         public int PtY;
         public uint Private;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct StartupInfo
+    {
+        public uint Cb;
+        public IntPtr Reserved;
+        public IntPtr Desktop;
+        public IntPtr Title;
+        public uint X;
+        public uint Y;
+        public uint XSize;
+        public uint YSize;
+        public uint XCountChars;
+        public uint YCountChars;
+        public uint FillAttribute;
+        public uint Flags;
+        public ushort ShowWindow;
+        public ushort CbReserved2;
+        public IntPtr Reserved2;
+        public IntPtr StdInput;
+        public IntPtr StdOutput;
+        public IntPtr StdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct ProcessInformation
+    {
+        public IntPtr Process;
+        public IntPtr Thread;
+        public uint ProcessId;
+        public uint ThreadId;
     }
 
     [LibraryImport("user32.dll", EntryPoint = "SetWindowsHookExW", SetLastError = true)]
@@ -129,6 +167,27 @@ internal static partial class NativeMethods
 
     [LibraryImport("kernel32.dll", EntryPoint = "GetModuleHandleW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     internal static partial IntPtr GetModuleHandle(string? lpModuleName);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "CreateProcessW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static unsafe partial bool CreateProcess(
+        string? lpApplicationName,
+        char* lpCommandLine,
+        IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes,
+        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandles,
+        uint dwCreationFlags,
+        IntPtr lpEnvironment,
+        string? lpCurrentDirectory,
+        ref StartupInfo lpStartupInfo,
+        out ProcessInformation lpProcessInformation);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool CloseHandle(IntPtr hObject);
+
+    [LibraryImport("user32.dll", EntryPoint = "MessageBoxW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    internal static partial int MessageBox(IntPtr hWnd, string lpText, string lpCaption, uint uType);
 
     [LibraryImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

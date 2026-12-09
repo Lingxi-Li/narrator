@@ -146,7 +146,7 @@ internal sealed class AzureSpeechSynthesizerAdapter : ISpeechSynthesizerAdapter
     }
 }
 
-public sealed class AzureSpeechEngine : ISpeechEngine
+public sealed class AzureSpeechEngine : ISpeechEngine, IUnexpectedExceptionSource
 {
     private static readonly TimeSpan DefaultPreconnectJoinTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan DefaultIdleReconnectBaseDelay = TimeSpan.FromSeconds(1);
@@ -266,6 +266,8 @@ public sealed class AzureSpeechEngine : ISpeechEngine
 
         _nextResourceIndex = PickRandomCandidateLocked();
     }
+
+    public event Action<string, Exception>? UnexpectedExceptionOccurred;
 
     public int TotalResourceCount => _resources.Count;
 
@@ -720,7 +722,9 @@ public sealed class AzureSpeechEngine : ISpeechEngine
                 return (new SpeechChunkResult(SpeechSynthesisOutcome.CanceledByUser), false, -1, generation, slot);
             }
 
-            _logger.Error($"Azure Speech resource '{resourceName}' synthesis threw an exception.", ex);
+            string message = $"Azure Speech resource '{resourceName}' synthesis threw an exception.";
+            _logger.Error(message, ex);
+            RaiseUnexpectedException(message, ex);
             return (new SpeechChunkResult(SpeechSynthesisOutcome.Failed), false, -1, generation, slot);
         }
     }
@@ -1030,7 +1034,9 @@ public sealed class AzureSpeechEngine : ISpeechEngine
         }
         catch (Exception ex)
         {
-            _logger.Error($"Failed to create Azure Speech synthesizer for resource '{_resources[slot.ResourceIndex].Name}'.", ex);
+            string message = $"Failed to create Azure Speech synthesizer for resource '{_resources[slot.ResourceIndex].Name}'.";
+            _logger.Error(message, ex);
+            RaiseUnexpectedException(message, ex);
             lock (_sync)
             {
                 slot.CreateTask = null;
@@ -1626,7 +1632,9 @@ public sealed class AzureSpeechEngine : ISpeechEngine
         }
         catch (Exception ex)
         {
-            _logger.Error("Azure Speech StopSpeakingAsync failed.", ex);
+            const string message = "Azure Speech StopSpeakingAsync failed.";
+            _logger.Error(message, ex);
+            RaiseUnexpectedException(message, ex);
         }
     }
 
@@ -1800,7 +1808,21 @@ public sealed class AzureSpeechEngine : ISpeechEngine
         }
         catch (Exception ex)
         {
-            _logger.Error("Disposing Azure Speech synthesizer failed.", ex);
+            const string message = "Disposing Azure Speech synthesizer failed.";
+            _logger.Error(message, ex);
+            RaiseUnexpectedException(message, ex);
+        }
+    }
+
+    private void RaiseUnexpectedException(string context, Exception exception)
+    {
+        try
+        {
+            UnexpectedExceptionOccurred?.Invoke(context, exception);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("UnexpectedExceptionOccurred subscriber threw an exception.", ex);
         }
     }
 

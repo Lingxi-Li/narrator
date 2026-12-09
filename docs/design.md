@@ -46,6 +46,7 @@ narrator/
 │   │   │   ├── ConfigLoader.cs
 │   │   │   └── ConfigLoadResult.cs
 │   │   ├── Diagnostics/
+│   │   │   ├── AppFaultInfo.cs
 │   │   │   └── IAppLogger.cs
 │   │   ├── Hotkey/
 │   │   │   ├── HotkeyChord.cs
@@ -74,7 +75,8 @@ narrator/
 │       ├── Clipboard/
 │       │   └── WinFormsClipboardReader.cs
 │       ├── Diagnostics/
-│       │   └── FileAppLogger.cs
+│       │   ├── FileAppLogger.cs
+│       │   └── ProcessRestartLauncher.cs
 │       ├── Hotkey/
 │       │   ├── IGlobalHotkey.cs
 │       │   ├── NativeMethods.cs
@@ -84,6 +86,7 @@ narrator/
 │       │   ├── AzureResourceHealthChecker.cs
 │       │   └── AzureSpeechEngine.cs
 │       └── UI/
+│           ├── FaultDialog.cs
 │           └── TrayIconFactory.cs
 └── tests/
     ├── Narrator.Core.Tests/
@@ -98,6 +101,7 @@ narrator/
     └── Narrator.App.Tests/
         ├── Narrator.App.Tests.csproj
         ├── GlobalHotkeyHookTests.cs
+        ├── FaultHandlingTests.cs
         ├── TrayIconFactoryTests.cs
         ├── AzureResourceHealthCheckerTests.cs
         ├── AzureSpeechEngineTests.cs
@@ -142,24 +146,29 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
 - `Main` is annotated with `[STAThread]` so WinForms, COM clipboard APIs, and `NotifyIcon` run on a Single-Threaded Apartment.
 - On startup, `Program` creates a named `Mutex` (`Local\Narrator_SingleInstance_Mutex`, `initiallyOwned: true`, `out bool createdNew`).
 - If `createdNew` is `false`, the process exits immediately with exit code `0` and shows no UI.
-- `ApplicationConfiguration.Initialize()` runs first, followed immediately by explicit installation of a `WindowsFormsSynchronizationContext` via `SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext())` before instantiating `NarratorApplicationContext` so UI-thread marshaling is guaranteed even before any `Control` handle is created.
-- `NarratorApplicationContext` captures that UI `SynchronizationContext` in its constructor before subscribing to background events or starting asynchronous lifecycle operations.
-- A `try/finally` block disposes `NarratorApplicationContext` and releases/disposes the `Mutex` on exit.
+- `ApplicationConfiguration.Initialize()` runs first, followed immediately by `Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException)` and explicit installation of a `WindowsFormsSynchronizationContext` via `SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext())` before instantiating `NarratorApplicationContext` so UI-thread marshaling is guaranteed even before any `Control` handle is created.
+- `Program` caches `Environment.ProcessPath` on startup, routes `Application.ThreadException` into `NarratorApplicationContext.ReportFatalException(...)` (while logging terminating `AppDomain.CurrentDomain.UnhandledException` notifications on a best-effort basis because the CLR terminates immediately afterward), and disposes `NarratorApplicationContext` plus releases and disposes the `Mutex` inside `finally`.
+- If `context.RestartRequested` is `true` on exit, `Program` invokes `ProcessRestartLauncher.TryLaunch(...)` **after** the single-instance `Mutex` has been released and closed, calling Win32 `CreateProcessW` directly with zero extra managed assembly loads so restarts succeed even if an in-place .NET runtime upgrade deleted the process's original shared runtime directory.
 
 ### 3.2 System Tray Host and Lifecycle Serialization (`NarratorApplicationContext`)
 
 - `NarratorApplicationContext` inherits from `System.Windows.Forms.ApplicationContext` and never creates a visible `Form`.
 - It creates a `NotifyIcon` with programmatically generated 32x32 icons (`TrayIconFactory`, converted via `GetHicon` with `DestroyIcon` cleanup of the temporary native handle after cloning) and a `ContextMenuStrip` containing two items: **Reload configuration** and **Exit**.
-- Left-clicking the tray icon (`NotifyIcon.MouseClick` with `MouseButtons.Left`) triggers the same **Reload configuration** flow as the tray menu item; right-click opens the context menu and other mouse buttons are ignored.
+- Left-clicking the tray icon (`NotifyIcon.MouseClick` with `MouseButtons.Left`) triggers **Reload configuration** during normal operation, or opens the unexpected-error `FaultDialog` (with **Restart**, **Exit**, and **Cancel** actions plus expandable exception details) when the application is in a faulted lockdown state; right-click opens the context menu and other mouse buttons are ignored.
 - Idle (blue), active-speaking (green), resource-checking (amber yellow `#D97706`), and non-transient error/alert (red) `Icon` instances are pre-created once on startup and swapped on the UI thread via the captured `SynchronizationContext`.
 - Tray icon and tooltip text (capped to WinForms' 63-character limit) are updated exclusively on the UI thread by reading live coordinator state and alert status in priority order:
-  1. Yellow + `Narrator - Checking (<resourceName>)` while startup or reload resource health checks are in progress.
-  2. Red + `Narrator - <resourceName>: <shortStatus>` when a startup or reload resource health check fails (preceding the fatal error dialog and exit).
-  3. Red + `Narrator - Config error` when no valid configuration is loaded (hides without clearing any underlying playback alert).
-  4. Red + `Narrator - Hotkey error` when configuration is valid but hotkey registration failed (hides without clearing any underlying playback alert).
-  5. Green + `Narrator - Speaking` when `PlaybackState` is `Preparing` or `Speaking` (immediate visual feedback on hotkey trigger).
-  6. Red + `Narrator (<available>/<total>) - Quota exceeded`, `Narrator (<available>/<total>) - Quota or access error`, `Narrator (<available>/<total>) - Auth error`, or `Narrator (<available>/<total>) - Rate or quota limit` (or `No resources available`) when `PlaybackState` is `Idle` or `Stopping` with a latched non-transient `SpeechAlertKind` or an empty candidate pool (`0/<total>`).
-  7. Blue + `Narrator (<available>/<total>)` when `PlaybackState` is `Idle` or `Stopping` with valid config, registered hotkey, remaining candidates, and no active alert (including after transient network or server timeouts).
+  1. Red + `Narrator - Restart (<ExceptionTypeName>)` when an unexpected runtime exception has latched the faulted lockdown state (highest priority; blocks playback and configuration reload until restart or exit).
+  2. Yellow + `Narrator - Checking (<resourceName>)` while startup or reload resource health checks are in progress.
+  3. Red + `Narrator - <resourceName>: <shortStatus>` when a startup or reload resource health check fails (preceding the fatal error dialog and exit).
+  4. Red + `Narrator - Config error` when no valid configuration is loaded (hides without clearing any underlying playback alert).
+  5. Red + `Narrator - Hotkey error` when configuration is valid but hotkey registration failed (hides without clearing any underlying playback alert).
+  6. Green + `Narrator - Speaking` when `PlaybackState` is `Preparing` or `Speaking` (immediate visual feedback on hotkey trigger).
+  7. Red + `Narrator (<available>/<total>) - Quota exceeded`, `Narrator (<available>/<total>) - Quota or access error`, `Narrator (<available>/<total>) - Auth error`, or `Narrator (<available>/<total>) - Rate or quota limit` (or `No resources available`) when `PlaybackState` is `Idle` or `Stopping` with a latched non-transient `SpeechAlertKind` or an empty candidate pool (`0/<total>`).
+  8. Blue + `Narrator (<available>/<total>)` when `PlaybackState` is `Idle` or `Stopping` with valid config, registered hotkey, remaining candidates, and no active alert (including after transient network or server timeouts).
+- **Unexpected exception lockdown (`ReportFatalException` and `FaultDialog`)**:
+  - Expected/recoverable conditions (clipboard busy `ExternalException` retries, `RegexMatchTimeoutException`, invalid `config.json` edits, `_engineFactory` initialization failure during reload, transient background pre-connect errors, and normal cancellation/timeouts) continue to use their dedicated recovery paths without locking down.
+  - Any unexpected runtime exception reported via `IUnexpectedExceptionSource` (`WinFormsClipboardReader`, `PlaybackCoordinator`, `GlobalHotkeyHook`, `AzureSpeechEngine`), caught at top-level event/lifecycle handlers (including unexpected health-check exceptions), or delivered by `Application.ThreadException` atomically latches the first `AppFaultInfo` (first-fault-wins), pauses playback admission, stops active playback asynchronously, unregisters the global hotkey, disables **Reload configuration**, and turns the tray icon red with tooltip `Narrator - Restart (<ExceptionTypeName>)`.
+  - Left-clicking the faulted tray icon displays `FaultDialog` (WinForms `TaskDialog` with a native Win32 `MessageBoxW` fallback preserving full details) showing the full exception details and offering **Restart**, **Exit**, and **Cancel** (re-entrancy guarded while open).
 - All UI callbacks check a `_disposed` flag on the UI thread before touching `NotifyIcon` or menu items so late background notifications never access disposed WinForms controls.
 - All `async void` WinForms event handlers (hotkey press, **Reload configuration**, and **Exit**) wrap their entire body in `try/catch` to log unexpected exceptions and keep the message pump alive.
 - **Lifecycle gate and shutdown cancellation**:
@@ -605,7 +614,7 @@ Splitting algorithm:
   - Hotkey registration failure -> log Win32 error code and chord string, restore previous hotkey on reload when possible, show `Narrator - Hotkey error` tooltip if no hotkey is registered.
   - Azure synthesis error or thrown exception -> log `CancellationReason`/`ErrorCode`/`ErrorDetails` or exception details and dispose the faulted synthesizer once drained; on a non-transient alert, remove the failed resource from the candidate pool and retry immediately with a remaining candidate when available, otherwise abort remaining chunks for the current session (latching the red tray alert when the candidate pool empties, after which hotkey presses are silent no-ops until reload or restart) and return to `Idle`.
   - Regex timeout -> log rule name/index and skip the timed-out rule without freezing the UI thread.
-  - Unhandled exceptions in `async void` tray or hotkey handlers -> caught at the handler boundary, logged, and never allowed to crash the WinForms message loop.
+  - Unhandled or unexpected runtime exceptions (such as a missing shared runtime assembly after an in-place .NET upgrade, clipboard reader exceptions outside `ExternalException`, or unhandled playback/hotkey/UI exceptions) -> log full details, immediately latch the red tray icon with tooltip `Narrator - Restart (<ExceptionTypeName>)`, block playback and configuration reload, unregister the hotkey, and display the full exception details with **Restart** and **Exit** options when the user left-clicks the tray icon.
 
 ## 7. Testing and Verification Plan
 

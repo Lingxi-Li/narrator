@@ -4,7 +4,7 @@ using Narrator.Core.Hotkey;
 
 namespace Narrator.App.Hotkey;
 
-public sealed class GlobalHotkeyHook : IGlobalHotkey
+public sealed class GlobalHotkeyHook : IGlobalHotkey, IUnexpectedExceptionSource
 {
     private static readonly TimeSpan DefaultHookStartupTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan DefaultHookShutdownTimeout = TimeSpan.FromSeconds(2);
@@ -69,6 +69,7 @@ public sealed class GlobalHotkeyHook : IGlobalHotkey
     }
 
     public event EventHandler? HotkeyPressed;
+    public event Action<string, Exception>? UnexpectedExceptionOccurred;
 
     public bool IsRegistered
     {
@@ -290,25 +291,41 @@ public sealed class GlobalHotkeyHook : IGlobalHotkey
 
             void HandleForegroundWindowChanged(IntPtr hwnd)
             {
-                if (hwnd == IntPtr.Zero
-                    || Volatile.Read(ref _registrationGeneration) != session.Generation
-                    || session.RehookWindowClasses is not { Count: > 0 } configuredClasses)
+                try
                 {
-                    return;
-                }
-
-                if (MatchesRehookWindowClass(hwnd, configuredClasses, out _))
-                {
-                    nuint armedId = NativeMethods.SetTimer(IntPtr.Zero, rehookTimerId, rehookDelayMs, IntPtr.Zero);
-                    if (armedId != 0)
+                    if (hwnd == IntPtr.Zero
+                        || Volatile.Read(ref _registrationGeneration) != session.Generation
+                        || session.RehookWindowClasses is not { Count: > 0 } configuredClasses)
                     {
-                        rehookTimerId = armedId;
+                        return;
+                    }
+
+                    if (MatchesRehookWindowClass(hwnd, configuredClasses, out _))
+                    {
+                        nuint armedId = NativeMethods.SetTimer(IntPtr.Zero, rehookTimerId, rehookDelayMs, IntPtr.Zero);
+                        if (armedId != 0)
+                        {
+                            rehookTimerId = armedId;
+                        }
+                    }
+                    else if (rehookTimerId != 0)
+                    {
+                        NativeMethods.KillTimer(IntPtr.Zero, rehookTimerId);
+                        rehookTimerId = 0;
                     }
                 }
-                else if (rehookTimerId != 0)
+                catch (Exception ex)
                 {
-                    NativeMethods.KillTimer(IntPtr.Zero, rehookTimerId);
-                    rehookTimerId = 0;
+                    const string message = "Unhandled exception in foreground window hook callback.";
+                    try
+                    {
+                        _logger.Error(message, ex);
+                    }
+                    catch
+                    {
+                    }
+
+                    RaiseUnexpectedException(message, ex);
                 }
             }
 
@@ -386,7 +403,9 @@ public sealed class GlobalHotkeyHook : IGlobalHotkey
                 ready.TrySetResult((false, error));
             }
 
-            _logger.Error("Low-level keyboard hook thread encountered an error.", ex);
+            const string message = "Low-level keyboard hook thread encountered an error.";
+            _logger.Error(message, ex);
+            RaiseUnexpectedException(message, ex);
         }
         finally
         {
@@ -557,7 +576,12 @@ public sealed class GlobalHotkeyHook : IGlobalHotkey
             }
             catch (Exception ex)
             {
-                ThreadPool.QueueUserWorkItem(_ => _logger.Error("Unhandled exception in low-level keyboard hook callback.", ex));
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    const string message = "Unhandled exception in low-level keyboard hook callback.";
+                    _logger.Error(message, ex);
+                    RaiseUnexpectedException(message, ex);
+                });
             }
         }
 
@@ -630,7 +654,21 @@ public sealed class GlobalHotkeyHook : IGlobalHotkey
         }
         catch (Exception ex)
         {
-            _logger.Error("Unhandled exception in HotkeyPressed subscriber.", ex);
+            const string message = "Unhandled exception in HotkeyPressed subscriber.";
+            _logger.Error(message, ex);
+            RaiseUnexpectedException(message, ex);
+        }
+    }
+
+    private void RaiseUnexpectedException(string context, Exception exception)
+    {
+        try
+        {
+            UnexpectedExceptionOccurred?.Invoke(context, exception);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("UnexpectedExceptionOccurred subscriber threw an exception.", ex);
         }
     }
 

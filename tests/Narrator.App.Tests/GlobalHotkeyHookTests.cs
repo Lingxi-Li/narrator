@@ -616,6 +616,30 @@ public sealed class GlobalHotkeyHookTests
         Assert.Null(threadFailure);
     }
 
+    [Fact]
+    public async Task ForegroundWindowCallbackException_IsCaughtAndReportedViaUnexpectedExceptionOccurred()
+    {
+        var testChord = new HotkeyChord(HotkeyModifiers.None, UnassignedTestTriggerVk, "TestUnassigned0xE9");
+        var faultTcs = new TaskCompletionSource<(string Context, Exception Ex)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var boom = new InvalidOperationException("Simulated GetClassName failure");
+
+        using var hook = new GlobalHotkeyHook(
+            logger: NullAppLogger.Instance,
+            uiContext: new SynchronizationContext(),
+            getWindowClassName: _ => throw boom);
+
+        hook.UnexpectedExceptionOccurred += (ctx, ex) => faultTcs.TrySetResult((ctx, ex));
+
+        Assert.True(hook.Register(testChord, out int win32Err, ["TscShellContainerClass"]), $"Register failed: {win32Err}");
+
+        hook.SimulateForegroundEventForTesting(new IntPtr(0x1234));
+
+        (string ctx, Exception ex) = await faultTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Contains("foreground window", ctx, StringComparison.OrdinalIgnoreCase);
+        Assert.Same(boom, ex);
+        Assert.True(hook.IsHookThreadAlive);
+    }
+
     private static void SendKey(ushort vk, bool keyUp)
     {
         TestInput[] inputs =

@@ -24,16 +24,35 @@ public sealed class FileAppLogger : IAppLogger
 
     private void Write(string level, string message, Exception? exception)
     {
-        string timestamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff");
-        var sb = new StringBuilder();
-        sb.Append('[').Append(timestamp).Append("] [").Append(level).Append("] ").AppendLine(message);
-
-        if (exception is not null)
+        string line;
+        try
         {
-            sb.AppendLine(exception.ToString());
-        }
+            string timestamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff");
+            var sb = new StringBuilder();
+            sb.Append('[').Append(timestamp).Append("] [").Append(level).Append("] ").AppendLine(message);
 
-        string line = sb.ToString();
+            if (exception is not null)
+            {
+                string exceptionText;
+                try
+                {
+                    exceptionText = exception.ToString();
+                }
+                catch
+                {
+                    exceptionText = $"{exception.GetType().Name}: {exception.Message}";
+                }
+
+                sb.AppendLine(exceptionText);
+            }
+
+            line = sb.ToString();
+        }
+        catch
+        {
+            // Logging must never throw or disrupt fault reporting in the tray application.
+            return;
+        }
 
         lock (_lock)
         {

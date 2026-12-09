@@ -4,7 +4,7 @@ using Narrator.Core.TextProcessing;
 
 namespace Narrator.Core.Playback;
 
-public sealed class PlaybackCoordinator
+public sealed class PlaybackCoordinator : IUnexpectedExceptionSource
 {
     public const long DefaultMaxCachedUtteranceBytes = 32L * 1024 * 1024;
 
@@ -52,6 +52,7 @@ public sealed class PlaybackCoordinator
     }
 
     public event Action<PlaybackState>? StateChanged;
+    public event Action<string, Exception>? UnexpectedExceptionOccurred;
 
     public PlaybackState State
     {
@@ -265,7 +266,9 @@ public sealed class PlaybackCoordinator
             }
             catch (Exception ex)
             {
-                _logger.Error("Cancellation callback failed while stopping playback.", ex);
+                const string message = "Cancellation callback failed while stopping playback.";
+                _logger.Error(message, ex);
+                RaiseUnexpectedException(message, ex);
             }
         }
 
@@ -277,7 +280,9 @@ public sealed class PlaybackCoordinator
             }
             catch (Exception ex)
             {
-                _logger.Error("Speech engine StopAsync failed.", ex);
+                const string message = "Speech engine StopAsync failed.";
+                _logger.Error(message, ex);
+                RaiseUnexpectedException(message, ex);
             }
         }
     }
@@ -461,7 +466,9 @@ public sealed class PlaybackCoordinator
         }
         catch (Exception ex)
         {
-            _logger.Error("Playback session encountered an unhandled error.", ex);
+            const string message = "Playback session encountered an unhandled error.";
+            _logger.Error(message, ex);
+            RaiseUnexpectedException(message, ex);
         }
         finally
         {
@@ -584,7 +591,9 @@ public sealed class PlaybackCoordinator
                 }
                 catch (Exception ex)
                 {
-                    _logger.Error("Pending stop task failed.", ex);
+                    const string message = "Pending stop task failed.";
+                    _logger.Error(message, ex);
+                    RaiseUnexpectedException(message, ex);
                 }
             }
         }
@@ -605,7 +614,21 @@ public sealed class PlaybackCoordinator
         }
         catch (Exception ex)
         {
-            _logger.Error("Playback StateChanged subscriber threw an exception.", ex);
+            const string message = "Playback StateChanged subscriber threw an exception.";
+            _logger.Error(message, ex);
+            RaiseUnexpectedException(message, ex);
+        }
+    }
+
+    private void RaiseUnexpectedException(string context, Exception exception)
+    {
+        try
+        {
+            UnexpectedExceptionOccurred?.Invoke(context, exception);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("UnexpectedExceptionOccurred subscriber threw an exception.", ex);
         }
     }
 

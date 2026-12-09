@@ -18,13 +18,16 @@ public sealed class NarratorApplicationContext : ApplicationContext
 
     private readonly string _configPath;
     private readonly IAppLogger _logger;
+    private readonly IClipboardReader _clipboardReader;
     private readonly Func<AzureSpeechConfig, IAppLogger, ISpeechEngine> _engineFactory;
     private readonly IResourceHealthChecker _resourceHealthChecker;
     private readonly bool _ownsResourceHealthChecker;
     private readonly Action<string, string> _showErrorDialog;
+    private readonly Func<AppFaultInfo, FaultDialogAction> _showFaultDialog;
     private readonly TimeSpan _reloadStopTimeout;
     private readonly TimeSpan _exitTotalTimeout;
     private readonly SynchronizationContext _uiContext;
+    private readonly int _uiThreadId;
     private readonly IGlobalHotkey _hotkeyWindow;
     private readonly PlaybackCoordinator _coordinator;
     private readonly NotifyIcon _notifyIcon;
@@ -41,6 +44,9 @@ public sealed class NarratorApplicationContext : ApplicationContext
     private AppConfig? _activeConfig;
     private ISpeechEngine? _activeEngine;
     private IReadOnlyList<string>? _registeredRehookWindowClasses;
+    private AppFaultInfo? _faultInfo;
+    private bool _isFaultDialogOpen;
+    private bool _restartRequested;
     private bool _isCheckingResources;
     private string? _checkingResourceName;
     private ResourceHealthCheckResult? _healthCheckFailure;
@@ -63,7 +69,8 @@ public sealed class NarratorApplicationContext : ApplicationContext
             audioPlayer: new WinMmAudioPlayer(logger),
             resourceHealthChecker: new AzureResourceHealthChecker(logger),
             ownsResourceHealthChecker: true,
-            showErrorDialog: ShowDefaultErrorDialog)
+            showErrorDialog: ShowDefaultErrorDialog,
+            showFaultDialog: FaultDialog.Show)
     {
     }
 
@@ -79,7 +86,8 @@ public sealed class NarratorApplicationContext : ApplicationContext
         Action? beforePrepareHook = null,
         IAudioPlayer? audioPlayer = null,
         IResourceHealthChecker? resourceHealthChecker = null,
-        Action<string, string>? showErrorDialog = null)
+        Action<string, string>? showErrorDialog = null,
+        Func<AppFaultInfo, FaultDialogAction>? showFaultDialog = null)
         : this(
             configPath,
             logger,
@@ -93,7 +101,8 @@ public sealed class NarratorApplicationContext : ApplicationContext
             audioPlayer,
             resourceHealthChecker ?? AlwaysHealthyResourceHealthChecker.Instance,
             ownsResourceHealthChecker: false,
-            showErrorDialog ?? ShowDefaultErrorDialog)
+            showErrorDialog ?? ShowDefaultErrorDialog,
+            showFaultDialog ?? FaultDialog.Show)
     {
     }
 
@@ -110,19 +119,23 @@ public sealed class NarratorApplicationContext : ApplicationContext
         IAudioPlayer? audioPlayer,
         IResourceHealthChecker resourceHealthChecker,
         bool ownsResourceHealthChecker,
-        Action<string, string> showErrorDialog)
+        Action<string, string> showErrorDialog,
+        Func<AppFaultInfo, FaultDialogAction> showFaultDialog)
     {
         _configPath = configPath ?? throw new ArgumentNullException(nameof(configPath));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _clipboardReader = clipboardReader ?? throw new ArgumentNullException(nameof(clipboardReader));
         _hotkeyWindow = hotkeyWindow ?? throw new ArgumentNullException(nameof(hotkeyWindow));
         _engineFactory = engineFactory ?? throw new ArgumentNullException(nameof(engineFactory));
         _resourceHealthChecker = resourceHealthChecker ?? throw new ArgumentNullException(nameof(resourceHealthChecker));
         _ownsResourceHealthChecker = ownsResourceHealthChecker;
         _showErrorDialog = showErrorDialog ?? throw new ArgumentNullException(nameof(showErrorDialog));
+        _showFaultDialog = showFaultDialog ?? throw new ArgumentNullException(nameof(showFaultDialog));
         _reloadStopTimeout = reloadStopTimeout;
         _exitTotalTimeout = exitTotalTimeout;
         _uiContext = SynchronizationContext.Current
             ?? throw new InvalidOperationException("WindowsFormsSynchronizationContext must be installed before creating NarratorApplicationContext.");
+        _uiThreadId = Environment.CurrentManagedThreadId;
 
         try
         {
@@ -147,9 +160,12 @@ public sealed class NarratorApplicationContext : ApplicationContext
             _notifyIcon.MouseClick += OnTrayIconMouseClick;
 
             _hotkeyWindow.HotkeyPressed += OnHotkeyPressed;
+            SubscribeFaultSource(_clipboardReader);
+            SubscribeFaultSource(_hotkeyWindow);
 
-            _coordinator = new PlaybackCoordinator(clipboardReader, _logger, audioPlayer, beforePrepareHook);
+            _coordinator = new PlaybackCoordinator(_clipboardReader, _logger, audioPlayer, beforePrepareHook);
             _coordinator.StateChanged += OnPlaybackStateChanged;
+            _coordinator.UnexpectedExceptionOccurred += OnComponentUnexpectedException;
 
             LoadInitialConfiguration();
             UpdateTrayStatusOnUiThread();
@@ -166,6 +182,9 @@ public sealed class NarratorApplicationContext : ApplicationContext
     internal bool IsCheckingIconActive => ReferenceEquals(_notifyIcon.Icon, _checkingTrayIcon);
     internal bool IsErrorIconActive => ReferenceEquals(_notifyIcon.Icon, _errorTrayIcon);
     internal bool IsReloadMenuEnabled => _reloadMenuItem.Enabled;
+    internal bool IsFaulted => Volatile.Read(ref _faultInfo) is not null;
+    internal AppFaultInfo? FaultInfo => Volatile.Read(ref _faultInfo);
+    internal bool RestartRequested => _restartRequested;
     internal AppConfig? ActiveConfig => _activeConfig;
     internal ISpeechEngine? ActiveEngine => _activeEngine;
     internal PlaybackState PlaybackState => _coordinator.State;
@@ -211,7 +230,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
         try
         {
             ResourceHealthCheckResult healthResult = await ExecuteHealthCheckAsync(config, shutdownToken);
-            if (_isExiting || _disposed)
+            if (_isExiting || _disposed || IsFaulted)
             {
                 return;
             }
@@ -234,6 +253,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
                 _activeConfig = config;
                 _activeEngine = pendingEngine;
                 pendingEngine = null; // Ownership transferred.
+                SubscribeFaultSource(_activeEngine);
 
                 _coordinator.Configure(_activeConfig, _activeEngine);
                 _activeEngine.Preconnect();
@@ -256,6 +276,12 @@ public sealed class NarratorApplicationContext : ApplicationContext
         {
             _logger.Info("Startup resource health check cancelled due to shutdown.");
         }
+        catch (Exception ex)
+        {
+            const string message = "Unhandled exception during startup.";
+            LogErrorSafe(message, ex);
+            ReportFatalException(message, ex);
+        }
         finally
         {
             _isCheckingResources = false;
@@ -273,7 +299,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
                 }
             }
 
-            if (!_pendingFatalExit && !_isExiting && !_disposed)
+            if (!_pendingFatalExit && !IsFaulted && !_isExiting && !_disposed)
             {
                 _coordinator.ResumeAdmission();
                 SetReloadMenuEnabledOnUiThread(true);
@@ -289,7 +315,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
             }
         }
 
-        if (fatalFailure.HasValue && !_isExiting && !_disposed)
+        if (fatalFailure.HasValue && !_isExiting && !_disposed && !IsFaulted)
         {
             // Yield to the UI message loop so Application.Run has subscribed to ThreadExit before exiting.
             await YieldToUiContextAsync();
@@ -301,7 +327,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
     {
         try
         {
-            if (_disposed || _isExiting || _isCheckingResources || _pendingFatalExit)
+            if (_disposed || _isExiting || _isCheckingResources || _pendingFatalExit || IsFaulted)
             {
                 return;
             }
@@ -316,7 +342,9 @@ public sealed class NarratorApplicationContext : ApplicationContext
         }
         catch (Exception ex)
         {
-            _logger.Error("Unhandled exception while handling hotkey.", ex);
+            const string message = "Unhandled exception while handling hotkey.";
+            LogErrorSafe(message, ex);
+            ReportFatalException(message, ex);
         }
     }
 
@@ -333,18 +361,26 @@ public sealed class NarratorApplicationContext : ApplicationContext
         }
         catch (Exception ex)
         {
-            _logger.Error("Unhandled exception during tray icon click.", ex);
+            const string message = "Unhandled exception during tray icon click.";
+            LogErrorSafe(message, ex);
+            ReportFatalException(message, ex);
         }
     }
 
-    internal Task HandleTrayIconMouseClickAsync(MouseButtons button)
+    internal async Task HandleTrayIconMouseClickAsync(MouseButtons button)
     {
-        if (button != MouseButtons.Left)
+        if (button != MouseButtons.Left || _disposed || _isExiting)
         {
-            return Task.CompletedTask;
+            return;
         }
 
-        return ReloadConfigurationAsync();
+        if (Volatile.Read(ref _faultInfo) is { } fault)
+        {
+            await HandleFaultDialogOnUiThreadAsync(fault);
+            return;
+        }
+
+        await ReloadConfigurationAsync();
     }
 
     private async void OnReloadClicked(object? sender, EventArgs e)
@@ -355,13 +391,15 @@ public sealed class NarratorApplicationContext : ApplicationContext
         }
         catch (Exception ex)
         {
-            _logger.Error("Unhandled exception during configuration reload.", ex);
+            const string message = "Unhandled exception during configuration reload.";
+            LogErrorSafe(message, ex);
+            ReportFatalException(message, ex);
         }
     }
 
     internal async Task ReloadConfigurationAsync()
     {
-        if (_disposed || _isExiting || _pendingFatalExit)
+        if (_disposed || _isExiting || _pendingFatalExit || IsFaulted)
         {
             return;
         }
@@ -413,7 +451,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
                 return;
             }
 
-            if (_isExiting || _disposed)
+            if (_isExiting || _disposed || IsFaulted)
             {
                 return;
             }
@@ -425,6 +463,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
             // Playback is drained and admission is paused; dispose the obsolete engine now so its
             // post-stop or idle-disconnect reconnects cannot run during the reload health check.
             ISpeechEngine? previousEngine = _activeEngine;
+            UnsubscribeFaultSource(previousEngine);
             _activeConfig = null;
             _activeEngine = null;
             _coordinator.Configure(null, null);
@@ -442,7 +481,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
             }
 
             ResourceHealthCheckResult healthResult = await ExecuteHealthCheckAsync(newConfig, shutdownToken);
-            if (_isExiting || _disposed)
+            if (_isExiting || _disposed || IsFaulted)
             {
                 return;
             }
@@ -498,6 +537,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
                 _activeConfig = newConfig;
                 _activeEngine = replacementEngine;
                 replacementEngine = null; // Ownership transferred.
+                SubscribeFaultSource(_activeEngine);
 
                 _coordinator.Configure(_activeConfig, _activeEngine);
                 _activeEngine.Preconnect();
@@ -509,6 +549,12 @@ public sealed class NarratorApplicationContext : ApplicationContext
         catch (OperationCanceledException) when (_isExiting || _disposed || shutdownToken.IsCancellationRequested)
         {
             _logger.Info("Configuration reload resource health check cancelled due to shutdown.");
+        }
+        catch (Exception ex)
+        {
+            const string message = "Unhandled exception during configuration reload.";
+            LogErrorSafe(message, ex);
+            ReportFatalException(message, ex);
         }
         finally
         {
@@ -527,12 +573,12 @@ public sealed class NarratorApplicationContext : ApplicationContext
                 }
             }
 
-            if (admissionPaused && !_isExiting && !_pendingFatalExit)
+            if (admissionPaused && !_isExiting && !_pendingFatalExit && !IsFaulted)
             {
                 _coordinator.ResumeAdmission();
             }
 
-            if (!_isExiting && !_disposed && !_pendingFatalExit)
+            if (!_isExiting && !_disposed && !_pendingFatalExit && !IsFaulted)
             {
                 SetReloadMenuEnabledOnUiThread(true);
                 UpdateTrayStatusOnUiThread();
@@ -547,7 +593,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
             }
         }
 
-        if (fatalFailure.HasValue && !_isExiting && !_disposed)
+        if (fatalFailure.HasValue && !_isExiting && !_disposed && !IsFaulted)
         {
             await HandleFatalHealthCheckFailureAsync(fatalFailure.Value);
         }
@@ -566,7 +612,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
         }
     }
 
-    internal async Task ExitApplicationAsync()
+    internal async Task ExitApplicationAsync(bool requestRestart = false)
     {
         if (_isExiting)
         {
@@ -574,6 +620,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
         }
 
         _isExiting = true;
+        _restartRequested = requestRestart;
         _shutdownCts.Cancel();
 
         _reloadMenuItem.Enabled = false;
@@ -602,6 +649,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
                 {
                     _coordinator.Configure(null, null);
                     ISpeechEngine? engineToDispose = _activeEngine;
+                    UnsubscribeFaultSource(engineToDispose);
                     _activeEngine = null;
 
                     if (engineToDispose is not null)
@@ -643,6 +691,10 @@ public sealed class NarratorApplicationContext : ApplicationContext
         {
             _disposed = true;
             _coordinator.StateChanged -= OnPlaybackStateChanged;
+            _coordinator.UnexpectedExceptionOccurred -= OnComponentUnexpectedException;
+            UnsubscribeFaultSource(_clipboardReader);
+            UnsubscribeFaultSource(_hotkeyWindow);
+            UnsubscribeFaultSource(_activeEngine);
             _hotkeyWindow.HotkeyPressed -= OnHotkeyPressed;
             _hotkeyWindow.Dispose();
 
@@ -674,7 +726,12 @@ public sealed class NarratorApplicationContext : ApplicationContext
             {
                 _coordinator.PauseAdmission();
                 _coordinator.StateChanged -= OnPlaybackStateChanged;
+                _coordinator.UnexpectedExceptionOccurred -= OnComponentUnexpectedException;
             }
+
+            UnsubscribeFaultSource(_clipboardReader);
+            UnsubscribeFaultSource(_hotkeyWindow);
+            UnsubscribeFaultSource(_activeEngine);
 
             if (_hotkeyWindow is not null)
             {
@@ -714,37 +771,17 @@ public sealed class NarratorApplicationContext : ApplicationContext
         base.Dispose(disposing);
     }
 
-    private async Task<ResourceHealthCheckResult> ExecuteHealthCheckAsync(
+    private Task<ResourceHealthCheckResult> ExecuteHealthCheckAsync(
         AppConfig config,
         CancellationToken shutdownToken)
     {
-        try
-        {
-            return await _resourceHealthChecker.CheckAllAsync(
-                config.AzureSpeech,
-                config.Ssml.Lang,
-                UpdateCheckingResource,
-                shutdownToken);
-        }
-        catch (OperationCanceledException) when (_isExiting || _disposed || shutdownToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            _logger.Error("Unexpected error during Azure Speech resource health check.", ex);
-            AzureSpeechResourceConfig fallbackResource = config.AzureSpeech.Resources[0];
-            string failedName = _checkingResourceName ?? fallbackResource.Name;
-            AzureSpeechResourceConfig matched = config.AzureSpeech.Resources.FirstOrDefault(
-                r => string.Equals(r.Name, failedName, StringComparison.Ordinal))
-                ?? fallbackResource;
-            return new ResourceHealthCheckResult(
-                IsHealthy: false,
-                FailedResourceName: matched.Name,
-                FailedResourceRegion: matched.Region,
-                FailureReason: $"Unexpected error during resource health check: {ex.Message}",
-                ShortStatus: "Unavailable");
-        }
+        // Let unexpected exceptions propagate to startup/reload handlers so they enter red fault
+        // lockdown (with Restart/Exit/Cancel dialog) rather than masquerading as resource unavailability.
+        return _resourceHealthChecker.CheckAllAsync(
+            config.AzureSpeech,
+            config.Ssml.Lang,
+            UpdateCheckingResource,
+            shutdownToken);
     }
 
     private void UpdateCheckingResource(AzureSpeechResourceConfig resource)
@@ -798,6 +835,124 @@ public sealed class NarratorApplicationContext : ApplicationContext
         MessageBox.Show(message, title, MessageBoxButtons.OK, MessageBoxIcon.Error);
     }
 
+    internal void ReportFatalException(string context, Exception exception)
+    {
+        if (_isExiting || _disposed || exception is null)
+        {
+            return;
+        }
+
+        AppFaultInfo fault = AppFaultInfo.FromException(context, exception);
+        if (Interlocked.CompareExchange(ref _faultInfo, fault, null) is not null)
+        {
+            return;
+        }
+
+        // Immediately block any new playback admission regardless of calling thread.
+        _coordinator.PauseAdmission();
+
+        if (Environment.CurrentManagedThreadId == _uiThreadId)
+        {
+            ApplyFaultedStateOnUiThread();
+        }
+        else
+        {
+            PostToUiThread(ApplyFaultedStateOnUiThread);
+        }
+    }
+
+    private void OnComponentUnexpectedException(string context, Exception exception)
+    {
+        ReportFatalException(context, exception);
+    }
+
+    private void ApplyFaultedStateOnUiThread()
+    {
+        if (_disposed || _isExiting)
+        {
+            return;
+        }
+
+        _isCheckingResources = false;
+        _checkingResourceName = null;
+        _reloadMenuItem.Enabled = false;
+        _registeredRehookWindowClasses = null;
+        _hotkeyWindow.Unregister();
+        UpdateTrayStatusOnUiThread();
+
+        // Stop any active playback asynchronously without acquiring _lifecycleGate.
+        _ = StopActivePlaybackAfterFaultAsync();
+    }
+
+    private async Task StopActivePlaybackAfterFaultAsync()
+    {
+        try
+        {
+            await _coordinator.StopAndWaitAsync(TimeSpan.FromSeconds(1), _shutdownCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Failed to stop active playback after entering faulted state.", ex);
+        }
+    }
+
+    private async Task HandleFaultDialogOnUiThreadAsync(AppFaultInfo fault)
+    {
+        if (_disposed || _isExiting || _isFaultDialogOpen)
+        {
+            return;
+        }
+
+        _isFaultDialogOpen = true;
+        FaultDialogAction action;
+        try
+        {
+            action = _showFaultDialog(fault);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Failed to display unexpected error dialog.", ex);
+            return;
+        }
+        finally
+        {
+            _isFaultDialogOpen = false;
+        }
+
+        if (_disposed || _isExiting)
+        {
+            return;
+        }
+
+        if (action == FaultDialogAction.Restart)
+        {
+            await ExitApplicationAsync(requestRestart: true);
+        }
+        else if (action == FaultDialogAction.Exit)
+        {
+            await ExitApplicationAsync(requestRestart: false);
+        }
+    }
+
+    private void SubscribeFaultSource(object? component)
+    {
+        if (component is IUnexpectedExceptionSource source)
+        {
+            source.UnexpectedExceptionOccurred += OnComponentUnexpectedException;
+        }
+    }
+
+    private void UnsubscribeFaultSource(object? component)
+    {
+        if (component is IUnexpectedExceptionSource source)
+        {
+            source.UnexpectedExceptionOccurred -= OnComponentUnexpectedException;
+        }
+    }
+
     private void PostToUiThread(Action action)
     {
         if (_disposed)
@@ -818,9 +973,23 @@ public sealed class NarratorApplicationContext : ApplicationContext
             }
             catch (Exception ex)
             {
-                _logger.Error("UI callback failed.", ex);
+                const string message = "UI callback failed.";
+                LogErrorSafe(message, ex);
+                ReportFatalException(message, ex);
             }
         }, null);
+    }
+
+    private void LogErrorSafe(string message, Exception ex)
+    {
+        try
+        {
+            _logger.Error(message, ex);
+        }
+        catch
+        {
+            // Logging failure must never prevent entering faulted lockdown.
+        }
     }
 
     private void SetReloadMenuEnabledOnUiThread(bool enabled)
@@ -830,7 +999,7 @@ public sealed class NarratorApplicationContext : ApplicationContext
             return;
         }
 
-        _reloadMenuItem.Enabled = enabled;
+        _reloadMenuItem.Enabled = enabled && !IsFaulted;
     }
 
     private void UpdateTrayStatusOnUiThread()
@@ -847,7 +1016,12 @@ public sealed class NarratorApplicationContext : ApplicationContext
         Icon targetIcon;
         string statusText;
 
-        if (_isCheckingResources)
+        if (Volatile.Read(ref _faultInfo) is { } fault)
+        {
+            targetIcon = _errorTrayIcon;
+            statusText = $"Narrator - Restart ({fault.ExceptionTypeName})";
+        }
+        else if (_isCheckingResources)
         {
             targetIcon = _checkingTrayIcon;
             statusText = string.IsNullOrWhiteSpace(_checkingResourceName)

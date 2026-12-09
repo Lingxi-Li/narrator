@@ -1,6 +1,8 @@
 using System.Diagnostics;
+using Narrator.App.Clipboard;
 using Narrator.App.Hotkey;
 using Narrator.App.Speech;
+using Narrator.App.UI;
 using Narrator.Core.Config;
 using Narrator.Core.Diagnostics;
 using Narrator.Core.Hotkey;
@@ -1490,6 +1492,221 @@ public sealed class NarratorApplicationContextTests
                 Assert.Equal("F13", hotkey.CurrentChord!.Value.DisplayText);
                 Assert.NotNull(hotkey.CurrentRehookWindowClasses);
                 Assert.Empty(hotkey.CurrentRehookWindowClasses!);
+            });
+        }
+        finally
+        {
+            File.Delete(configPath);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UnexpectedClipboardException_LocksDownRedBlocksPlaybackAndReload_AndLeftClickShowsFaultDialog(
+        bool expectedRestartRequested)
+    {
+        FaultDialogAction finalAction = expectedRestartRequested ? FaultDialogAction.Restart : FaultDialogAction.Exit;
+        string configPath = WriteTempConfig("key-v1");
+        try
+        {
+            RunOnWinFormsStaThread(async () =>
+            {
+                var hotkey = new FakeGlobalHotkey();
+                int speakCalls = 0;
+                int factoryCalls = 0;
+                int dialogCalls = 0;
+                AppFaultInfo? observedFault = null;
+                var dialogResponses = new Queue<FaultDialogAction>([FaultDialogAction.Cancel, finalAction]);
+
+                var clipboard = new WinFormsClipboardReader(
+                    NullAppLogger.Instance,
+                    () => throw new FileNotFoundException(
+                        "Could not load assembly 'System.Reflection.Metadata'.",
+                        "System.Reflection.Metadata, Version=10.0.0.0"),
+                    retryDelayMs: 0);
+
+                using var context = new NarratorApplicationContext(
+                    configPath,
+                    NullAppLogger.Instance,
+                    clipboard,
+                    hotkey,
+                    (_, _) =>
+                    {
+                        Interlocked.Increment(ref factoryCalls);
+                        return new StubSpeechEngine(onSpeak: (_, _) =>
+                        {
+                            Interlocked.Increment(ref speakCalls);
+                            return Task.FromResult(SpeechSynthesisOutcome.Completed);
+                        });
+                    },
+                    reloadStopTimeout: TimeSpan.FromSeconds(1),
+                    exitTotalTimeout: TimeSpan.FromSeconds(1),
+                    showFaultDialog: fault =>
+                    {
+                        dialogCalls++;
+                        observedFault = fault;
+                        return dialogResponses.Dequeue();
+                    });
+
+                Assert.False(context.IsFaulted);
+                Assert.True(hotkey.IsRegistered);
+                Assert.True(context.IsReloadMenuEnabled);
+
+                // 1. Trigger hotkey -> clipboard throws FileNotFoundException -> enters red faulted lockdown immediately.
+                hotkey.RaisePressed();
+
+                Assert.True(context.IsFaulted);
+                Assert.True(context.IsErrorIconActive);
+                Assert.Equal("Narrator - Restart (FileNotFoundException)", context.CurrentTooltip);
+                Assert.False(context.IsReloadMenuEnabled);
+                Assert.False(hotkey.IsRegistered);
+                Assert.Equal(0, Volatile.Read(ref speakCalls));
+                Assert.NotNull(context.FaultInfo);
+                Assert.Contains("System.Reflection.Metadata", context.FaultInfo!.Details, StringComparison.Ordinal);
+
+                // 2. Subsequent hotkey press and ReloadConfigurationAsync are blocked; first fault wins.
+                hotkey.RaisePressed();
+                await context.ReloadConfigurationAsync();
+                context.ReportFatalException("Second cascading fault", new InvalidOperationException("secondary"));
+                Assert.Equal(0, Volatile.Read(ref speakCalls));
+                Assert.Equal(1, Volatile.Read(ref factoryCalls));
+                Assert.Equal("Narrator - Restart (FileNotFoundException)", context.CurrentTooltip);
+
+                // 3. Right-click and middle-click do NOT open fault dialog.
+                await context.HandleTrayIconMouseClickAsync(MouseButtons.Right);
+                await context.HandleTrayIconMouseClickAsync(MouseButtons.Middle);
+                Assert.Equal(0, dialogCalls);
+
+                // 4. First left-click opens dialog -> Cancel keeps red faulted lockdown without exiting.
+                await context.HandleTrayIconMouseClickAsync(MouseButtons.Left);
+                Assert.Equal(1, dialogCalls);
+                Assert.NotNull(observedFault);
+                Assert.Equal("FileNotFoundException", observedFault!.ExceptionTypeName);
+                Assert.True(context.IsFaulted);
+                Assert.True(context.IsErrorIconActive);
+                Assert.False(context.RestartRequested);
+
+                // 5. Second left-click -> Exit or Restart exits cleanly with expected RestartRequested flag.
+                await context.HandleTrayIconMouseClickAsync(MouseButtons.Left);
+                Assert.Equal(2, dialogCalls);
+                Assert.Equal(expectedRestartRequested, context.RestartRequested);
+            });
+        }
+        finally
+        {
+            File.Delete(configPath);
+        }
+    }
+
+    [Fact]
+    public void UnexpectedBackgroundEngineException_EntersRedFaultedState_AndStaysRedAfterPlaybackReturnsIdle()
+    {
+        string configPath = WriteTempConfig("key-v1");
+        try
+        {
+            RunOnWinFormsStaThread(async () =>
+            {
+                var hotkey = new FakeGlobalHotkey();
+                int speakCalls = 0;
+
+                using var context = new NarratorApplicationContext(
+                    configPath,
+                    NullAppLogger.Instance,
+                    new StubClipboardReader("Hello"),
+                    hotkey,
+                    (_, _) => new StubSpeechEngine(onSpeak: (_, _) =>
+                    {
+                        Interlocked.Increment(ref speakCalls);
+                        return Task.FromException<SpeechSynthesisOutcome>(new InvalidOperationException("Native crash"));
+                    }),
+                    reloadStopTimeout: TimeSpan.FromSeconds(1),
+                    exitTotalTimeout: TimeSpan.FromSeconds(1));
+
+                hotkey.RaisePressed();
+
+                await WaitUntilAsync(
+                    () => context.IsFaulted
+                        && context.PlaybackState == PlaybackState.Idle
+                        && context.IsErrorIconActive
+                        && !context.IsReloadMenuEnabled
+                        && !hotkey.IsRegistered,
+                    TimeSpan.FromSeconds(5));
+
+                Assert.Equal("Narrator - Restart (InvalidOperationException)", context.CurrentTooltip);
+                Assert.Equal(1, Volatile.Read(ref speakCalls));
+
+                // Subsequent hotkey presses and reload attempts remain blocked.
+                hotkey.RaisePressed();
+                await context.ReloadConfigurationAsync();
+                await Task.Delay(50);
+                Assert.Equal(1, Volatile.Read(ref speakCalls));
+                Assert.Equal("Narrator - Restart (InvalidOperationException)", context.CurrentTooltip);
+            });
+        }
+        finally
+        {
+            File.Delete(configPath);
+        }
+    }
+
+    [Fact]
+    public void UnexpectedHealthCheckExceptionDuringReload_EntersRedFaultedLockdownWithRestartDialogInsteadOfImmediateExit()
+    {
+        string configPath = WriteTempConfig("key-v1");
+        try
+        {
+            RunOnWinFormsStaThread(async () =>
+            {
+                var hotkey = new FakeGlobalHotkey();
+                int checkCalls = 0;
+                int healthDialogCalls = 0;
+                int faultDialogCalls = 0;
+                AppFaultInfo? observedFault = null;
+
+                var checker = new StubResourceHealthChecker((_, _, _, _) =>
+                {
+                    if (Interlocked.Increment(ref checkCalls) == 1)
+                    {
+                        return Task.FromResult(new ResourceHealthCheckResult(IsHealthy: true));
+                    }
+
+                    throw new TypeLoadException("Simulated missing type during reload check");
+                });
+
+                using var context = new NarratorApplicationContext(
+                    configPath,
+                    NullAppLogger.Instance,
+                    new StubClipboardReader("Hello"),
+                    hotkey,
+                    (_, _) => new StubSpeechEngine(),
+                    reloadStopTimeout: TimeSpan.FromSeconds(1),
+                    exitTotalTimeout: TimeSpan.FromSeconds(1),
+                    resourceHealthChecker: checker,
+                    showErrorDialog: (_, _) => healthDialogCalls++,
+                    showFaultDialog: fault =>
+                    {
+                        faultDialogCalls++;
+                        observedFault = fault;
+                        return FaultDialogAction.Restart;
+                    });
+
+                await context.ReloadConfigurationAsync();
+
+                Assert.Equal(0, healthDialogCalls);
+                Assert.True(context.IsFaulted);
+                Assert.True(context.IsErrorIconActive);
+                Assert.Equal("Narrator - Restart (TypeLoadException)", context.CurrentTooltip);
+                Assert.False(context.IsReloadMenuEnabled);
+                Assert.False(hotkey.IsRegistered);
+                Assert.False(context.RestartRequested);
+
+                await context.HandleTrayIconMouseClickAsync(MouseButtons.Left);
+
+                Assert.Equal(1, faultDialogCalls);
+                Assert.NotNull(observedFault);
+                Assert.Equal("TypeLoadException", observedFault!.ExceptionTypeName);
+                Assert.True(context.RestartRequested);
             });
         }
         finally

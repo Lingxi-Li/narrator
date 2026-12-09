@@ -4,7 +4,7 @@ Narrator is a lightweight, headless Windows system tray utility written in C# (.
 
 ## Features
 
-- Runs silently in the Windows system tray with no main window, two menu actions (**Reload configuration** and **Exit**), and left-click on the tray icon as a shortcut to reload configuration.
+- Runs silently in the Windows system tray with no main window, two menu actions (**Reload configuration** and **Exit**), and left-click on the tray icon to reload configuration (or open the full exception dialog with **Restart** and **Exit** options if an unexpected runtime exception locks the app into red fault state).
 - Integrates directly with Azure AI Speech via `Microsoft.CognitiveServices.Speech` with configurable region, subscription key, and voice (default `zh-CN-XiaoxiaoMultilingualNeural`).
 - Uses a single Windows global hotkey via an observe-only low-level keyboard hook (`WH_KEYBOARD_LL`, default `Ctrl+Shift+;`) that passes all keystrokes through unchanged and starts reading clipboard text when idle or stops playback immediately when speaking.
 - Performs a silent no-op (no sound, no popup, no Azure request) when the clipboard is empty, whitespace-only, non-text, or empty after text processing.

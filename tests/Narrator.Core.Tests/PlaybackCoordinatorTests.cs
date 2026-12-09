@@ -268,14 +268,22 @@ public sealed class PlaybackCoordinatorTests
     }
 
     [Fact]
-    public async Task OnHotkeyPressed_EngineThrowsException_ResetsToIdleAndAbortsRemainingChunks()
+    public async Task OnHotkeyPressed_EngineThrowsException_ResetsToIdleAbortsRemainingChunksAndReportsUnexpectedException()
     {
         string twoChunks = new string('a', 180) + "\n\n" + new string('b', 180);
         var clipboard = new StubClipboardReader(twoChunks);
         var idleReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? faultContext = null;
+        Exception? faultException = null;
 
-        var engine = new FakeSpeechEngine(onSpeak: (_, _) => Task.FromException<SpeechSynthesisOutcome>(new InvalidOperationException("boom")));
+        var boom = new InvalidOperationException("boom");
+        var engine = new FakeSpeechEngine(onSpeak: (_, _) => Task.FromException<SpeechSynthesisOutcome>(boom));
         var coordinator = new PlaybackCoordinator(clipboard);
+        coordinator.UnexpectedExceptionOccurred += (ctx, ex) =>
+        {
+            faultContext = ctx;
+            faultException = ex;
+        };
         coordinator.StateChanged += s =>
         {
             if (s == PlaybackState.Idle)
@@ -290,6 +298,8 @@ public sealed class PlaybackCoordinatorTests
 
         Assert.Single(engine.ReceivedSsml);
         Assert.Equal(PlaybackState.Idle, coordinator.State);
+        Assert.NotNull(faultContext);
+        Assert.Same(boom, faultException);
     }
 
     [Fact]
@@ -617,10 +627,13 @@ public sealed class PlaybackCoordinatorTests
         await RunAndWaitIdleAsync();
         Assert.Single(engine.ReceivedSsml);
 
-        // 2. If local playback throws on chunk 0, invalidate cache and fall back to live synthesis.
+        // 2. If local playback throws on chunk 0, invalidate cache and fall back to live synthesis without faulting.
+        bool faultReported = false;
+        coordinator.UnexpectedExceptionOccurred += (_, _) => faultReported = true;
         player.OnPlay = (_, _) => throw new InvalidOperationException("Audio device error");
         await RunAndWaitIdleAsync();
         Assert.Equal(2, engine.ReceivedSsml.Count);
+        Assert.False(faultReported);
 
         // 3. Normal playback re-cached it; now Configure() clears cache.
         player.OnPlay = null;
