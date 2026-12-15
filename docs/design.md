@@ -256,8 +256,8 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
   1. Read raw clipboard text on the UI thread via `IClipboardReader.TryReadText()`.
   2. If `string.IsNullOrWhiteSpace(rawText)`, remain `Idle` and return immediately (silent no-op).
   3. Snapshot the active `AppConfig` and `ISpeechEngine`, create a session `CancellationTokenSource`, transition state to `Preparing`, increment `_generation`, and launch a background `Task` (`_activeSessionTask`).
-  4. On the background thread, run Stage 1 (`TextProcessingPipeline`), Stage 2 (`UnicodeSanitizer` + final non-whitespace check), and Stage 3 (`TextChunker` + `SsmlBuilder`), honoring the session's `CancellationToken`.
-  5. If the sanitized text is empty/whitespace-only, exit cleanly without touching `ISpeechEngine`.
+  4. On the background thread, run `TextProcessingPipeline.Process` (rules, XML sanitization, and whole-text edge cleanup), honoring the session's `CancellationToken`.
+  5. If preprocessing returns `null`, return to `Idle` without invoking `ISpeechEngine`; otherwise, split the text and build SSML with `TextChunker` and `SsmlBuilder`.
   6. Transition `Preparing -> Speaking` under `_gate` only if the session is still active and not cancelled; if already cancelled, skip synthesis completely.
   7. For each SSML chunk, call `await engine.SpeakSsmlAsync(chunkSsml, ct)`:
      - On `SpeechSynthesisOutcome.Completed`: clear any latched `ActiveAlert` (guarded by `_configGeneration`) and proceed to the next chunk.
@@ -556,13 +556,16 @@ The pipeline strictly separates plain-text rules, Unicode/XML sanitization, SSML
    - `isRegex == false`: run `string.Replace` with `Ordinal` or `OrdinalIgnoreCase`.
 3. Normalize whitespace: collapse runs of horizontal whitespace (`[ \t]+`) to a single space, trim trailing spaces per line, collapse 3+ consecutive newlines to `\n\n`, and trim leading/trailing whitespace.
 
-### Stage 2: Unicode/XML Sanitization and Final No-Op Check (`UnicodeSanitizer`)
+### Stage 2: Unicode/XML Sanitization and Clipboard Edge Cleanup
 
 1. Iterate the string by UTF-16 code units while validating surrogate pairs:
    - Preserve valid surrogate pairs (`char.IsHighSurrogate` followed by `char.IsLowSurrogate`) whose Unicode scalar value is valid in XML 1.0 (`<= 0x10FFFF`).
    - Drop unpaired high or low surrogates so `XDocument`/`XElement` serialization can never fail with an invalid surrogate exception.
    - Drop XML 1.0 illegal BMP characters (`< 0x20` except `\t`, `\n`, `\r`, plus `0xFFFE` and `0xFFFF`).
-2. Re-trim and check `string.IsNullOrWhiteSpace(sanitized)`: if empty (for example, clipboard contained only `\u0001` or unpaired surrogates), return `null` so `PlaybackCoordinator` performs a silent no-op with zero Azure requests.
+2. After `UnicodeSanitizer.SanitizeForXml10`, `TextProcessingPipeline` trims whitespace, box-drawing characters, and common bullets from the edges of the entire clipboard text and unwraps matching quotation marks around it.
+   This happens before chunking, never at internal chunk boundaries, and does not modify the system clipboard.
+   Separate quotations, punctuation that affects intonation, and meaningful symbols such as the signs in `-50%` and `C++` are preserved.
+3. Return `null` if the result is empty or contains only whitespace, decorations, quotes, brackets, and common sentence punctuation, so `PlaybackCoordinator` skips synthesis entirely.
 
 ### Stage 3: SSML-Budget-Aware Chunking (`TextChunker`) and SSML Generation (`SsmlBuilder`)
 
@@ -631,7 +634,7 @@ Splitting algorithm:
 3. **`TextProcessingPipelineTests`**:
    - Ordered regex and literal rules, `ignoreCase`, `enabled: false`, regex timeout recovery.
    - Default Markdown and fine-tuning rules: angle-bracket cleanup (`<prosody>`, `Task<string>`, preserving comparisons and escaped `\<tag\>`), structural markers (blockquotes, table separators and border pipes, horizontal rules, task/unordered list bullets, headings), inline links including balanced parentheses `[x](https://example.com/a_(b))` and empty targets `[x]()`, images, inline code, `***bold italic***`, `**bold**`, `__bold__`, `~~strikethrough~~`, `*italic*`, `_italic_`, and preservation of `snake_case_name` and escaped `\*literal\*`.
-   - Whitespace normalization and silent no-op (`null`) for empty, whitespace-only, or emptied-after-rules inputs.
+   - Whitespace normalization, whole-text edge cleanup after rules and XML sanitization, and preservation of meaningful punctuation and symbols.
 4. **`UnicodeSanitizerTests`**:
    - Strips XML 1.0 illegal control characters (`\u0001`, `\u0000`, `\uFFFE`) and unpaired high/low surrogates while preserving valid surrogate pairs (emoji, CJK Extension B) and `\t`/`\n`/`\r`.
    - Control-only input (`"\u0001\u0002"`) sanitizes to empty and triggers silent no-op.
@@ -644,7 +647,8 @@ Splitting algorithm:
    - `<prosody>` emitted with only non-default `rate`/`pitch` (including emitting `rate="100%"` as non-default 2.0x speed) and omitted for true default equivalents (`"1.0"`, `"1"`, `"0%"`, `"+0%"`, `"-0%"`, `"default"`).
    - CJK/Latin `<break time="...ms"/>` insertion in both directions (adjacent and space-separated, using `\u4E2D\u6587` escapes), disabled when `0`, safe with XML entities (`\u4E2D\u6587&English`).
 7. **`PlaybackCoordinatorTests`**:
-   - Empty, whitespace, control-only (`\u0001`), and emptied-after-rules clipboard inputs -> zero `ISpeechEngine` calls, remains `Idle`.
+   - Empty, whitespace, control-only (`\u0001`), decoration-only, sentence-punctuation-only, and emptied-after-rules clipboard inputs -> zero synthesis calls.
+   - Outer decorations do not change chunk budgets or cache matches; decorations inside the text survive even at a chunk boundary.
    - Valid text -> transitions `Idle -> Preparing -> Speaking -> Idle` and dispatches expected SSML.
    - Hotkey during `Preparing` (cancellation before SDK invocation) -> never calls `SpeakSsmlAsync`, returns cleanly to `Idle`.
    - Deterministic start-versus-stop interleaving test verifying cancellation right before SDK start cannot leave a running synthesis behind.

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Xml.Linq;
 using Narrator.Core.Config;
 using Narrator.Core.Playback;
 using Xunit;
@@ -59,6 +60,11 @@ public sealed class PlaybackCoordinatorTests
     [Theory]
     [InlineData("\u0001\u0002")]
     [InlineData("STRIP_ME")]
+    [InlineData("\u2500 \u2022 \u2500")]
+    [InlineData("\u2026\u2026\uFF01\uFF01\uFF01")]
+    [InlineData("\u201C ...?! \u201D")]
+    [InlineData("\u201C\u2026\u2026\u201D\uFF01")]
+    [InlineData("\u300C?\u300D\u2026")]
     public async Task OnHotkeyPressed_EmptiedAfterProcessing_CompletesNaturallyWithZeroEngineCalls(string clipboardText)
     {
         var clipboard = new StubClipboardReader(clipboardText);
@@ -84,6 +90,7 @@ public sealed class PlaybackCoordinatorTests
 
         Assert.Equal([PlaybackState.Preparing, PlaybackState.Idle], states.ToArray());
         Assert.Equal(PlaybackState.Idle, coordinator.State);
+        Assert.Equal(0, engine.BeginUtteranceCalls);
         Assert.Empty(engine.ReceivedSsml);
         Assert.Equal(0, engine.StopCalls);
     }
@@ -799,8 +806,9 @@ public sealed class PlaybackCoordinatorTests
     [Fact]
     public async Task BeginUtterance_CalledOncePerLiveMultiChunkUtterance_AndSkippedOnCacheHit()
     {
-        string twoChunks = new string('a', 180) + "\n\n" + new string('b', 180);
-        var clipboard = new StubClipboardReader(twoChunks);
+        string first = new string('a', 199) + "\u2500";
+        string second = "\u2500" + new string('b', 198) + "?";
+        var clipboard = new MutableClipboardReader($"\u2500{first}{second}\u2500");
         byte[] wav = [1, 2, 3, 4];
 
         var engine = new FakeSpeechEngine(
@@ -825,12 +833,13 @@ public sealed class PlaybackCoordinatorTests
             }
         }
 
-        // 1. Live 2-chunk utterance invokes BeginUtterance exactly once for both chunks.
+        // Trim before splitting at 200 characters, keeping the decoration on both sides of the split.
         await RunAndWaitIdleAsync();
-        Assert.Equal(2, engine.ReceivedSsml.Count);
+        Assert.Equal([first, second], engine.ReceivedSsml.Select(ssml => XElement.Parse(ssml).Value));
         Assert.Equal(1, engine.BeginUtteranceCalls);
 
-        // 2. Identical utterance hits local audio cache -> BeginUtterance is NOT called.
+        // The same text without the outer decoration reuses the cached audio.
+        clipboard.Text = first + second;
         await RunAndWaitIdleAsync();
         Assert.Equal(2, engine.ReceivedSsml.Count);
         Assert.Equal(1, engine.BeginUtteranceCalls);

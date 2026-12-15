@@ -107,6 +107,30 @@ public sealed class TextProcessingPipelineTests
     }
 
     [Fact]
+    public void Process_RemovesWrappingQuotesAfterMarkdownAndXmlCleanup()
+    {
+        const string input = "\u0001**\u201C\u4F60\u597D\u3002\u201D**\u0002";
+
+        Assert.Equal("\u4F60\u597D\u3002", TextProcessingPipeline.Process(input, LoadExampleRules()));
+    }
+
+    [Theory]
+    [InlineData("\u2500\u2500\u2500 \u4F60\u597D \u2500\u2500\u2500", "\u4F60\u597D")]
+    [InlineData("\u2022 \u300C \u201C-50%\u201D \u300D\n\u2501", "-50%")]
+    [InlineData("\"\u4F60\u786E\u5B9A\uFF1F\"", "\u4F60\u786E\u5B9A\uFF1F")]
+    [InlineData("\u2500C++", "C++")]
+    [InlineData(".NET and C# \u2500", ".NET and C#")]
+    [InlineData("\u2500 % \u2500", "%")]
+    [InlineData("\u2500\U00020000!\U0001F469\u200D\U0001F4BB\u2500", "\U00020000!\U0001F469\u200D\U0001F4BB")]
+    [InlineData("\u2500 \"one\" and \"two\" \u2500", "\"one\" and \"two\"")]
+    [InlineData("\u2500 \u201CWait\u201D!", "\u201CWait\u201D!")]
+    [InlineData("\u2500 5'10\"", "5'10\"")]
+    public void Process_TrimsOnlyOuterDecorationsAndPreservesMeaningfulEdges(string input, string expected)
+    {
+        Assert.Equal(expected, TextProcessingPipeline.Process(input, []));
+    }
+
+    [Fact]
     public void Process_LiteralAndOrderedRules_RespectCaseAndOrder()
     {
         const string json = """

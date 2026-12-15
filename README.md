@@ -9,6 +9,8 @@ Narrator is a lightweight, headless Windows system tray utility written in C# (.
 - Uses a single Windows global hotkey via an observe-only low-level keyboard hook (`WH_KEYBOARD_LL`, default `Ctrl+Shift+;`) that passes all keystrokes through unchanged and starts reading clipboard text when idle or stops playback immediately when speaking.
 - Performs a silent no-op (no sound, no popup, no Azure request) when the clipboard is empty, whitespace-only, non-text, or empty after text processing.
 - Applies ordered, configurable text and regex replacement rules (including Markdown cleanup and custom pronunciations) before generating XML-safe W3C SSML with optional speech rate, pitch, and CJK/Latin boundary breaks.
+- Trims decorative borders, bullets, and matching outer quotes from the clipboard text before splitting it into requests, without changing the clipboard itself.
+  Sentence punctuation is kept for intonation but skipped when there is nothing else to read.
 
 ## Prerequisites
 

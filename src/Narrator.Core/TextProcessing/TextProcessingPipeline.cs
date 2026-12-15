@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.RegularExpressions;
 using Narrator.Core.Config;
 using Narrator.Core.Diagnostics;
@@ -65,9 +66,65 @@ public static class TextProcessingPipeline
         text = ExcessiveNewlinesRegex.Replace(text, "\n\n");
         text = text.Trim();
 
-        // Stage 2: sanitize XML-illegal characters and unpaired UTF-16 surrogates before final no-op check.
-        text = UnicodeSanitizer.SanitizeForXml10(text).Trim();
-
-        return string.IsNullOrWhiteSpace(text) ? null : text;
+        return TrimClipboardEdges(UnicodeSanitizer.SanitizeForXml10(text));
     }
+
+    private static string? TrimClipboardEdges(string text)
+    {
+        int start = 0;
+        int end = text.Length;
+        while (start < end)
+        {
+            while (start < end && IsDecoration(text[start]))
+            {
+                start++;
+            }
+
+            while (start < end && IsDecoration(text[end - 1]))
+            {
+                end--;
+            }
+
+            if (!HasWrappingQuotes(text.AsSpan(start, end - start)))
+            {
+                break;
+            }
+
+            start++;
+            end--;
+        }
+
+        // Intonation and grouping marks only matter when there is something to pronounce.
+        foreach (char c in text.AsSpan(start, end - start))
+        {
+            if (!IsDecoration(c) && !IsContextOnlyPunctuation(c))
+            {
+                return text[start..end];
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsDecoration(char c) =>
+        char.IsWhiteSpace(c)
+        || c is >= '\u2500' and <= '\u257F' // Box drawing
+            or '\u2022' or '\u2023' or '\u2043' or '\u25E6'; // Bullets
+
+    private static bool HasWrappingQuotes(ReadOnlySpan<char> text)
+    {
+        return text.Length >= 2
+            && (text[0], text[^1]) is ('"', '"') or ('\'', '\'') or ('\u00AB', '\u00BB')
+                or ('\u2018', '\u2019') or ('\u201C', '\u201D')
+                or ('\u300C', '\u300D') or ('\u300E', '\u300F')
+            // Don't take one quote from each of two separate quotations.
+            && !text[1..^1].ContainsAny(text[0], text[^1]);
+    }
+
+    private static bool IsContextOnlyPunctuation(char c) =>
+        c is '.' or ',' or ';' or ':' or '!' or '?' or '"' or '\''
+            or '\u2013' or '\u2014' or '\u2026' or '\u3001' or '\u3002'
+            or '\uFF01' or '\uFF0C' or '\uFF0E' or '\uFF1A' or '\uFF1B' or '\uFF1F'
+        || char.GetUnicodeCategory(c) is UnicodeCategory.InitialQuotePunctuation or UnicodeCategory.FinalQuotePunctuation
+            or UnicodeCategory.OpenPunctuation or UnicodeCategory.ClosePunctuation;
 }
