@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using System.Text.RegularExpressions;
 using Narrator.Core.Config;
 using Narrator.Core.Diagnostics;
@@ -7,10 +8,8 @@ namespace Narrator.Core.TextProcessing;
 
 public static class TextProcessingPipeline
 {
+    private const string PauseMarks = ".,;:!?\u2013\u2014\u2026\u3001\u3002\uFF01\uFF0C\uFF0E\uFF1A\uFF1B\uFF1F";
     private static readonly Regex HorizontalWhitespaceRegex = new("[ \\t]+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-    private static readonly Regex TrailingSpacesPerLineRegex = new("[ \\t]+\\n", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-    private static readonly Regex LeadingSpacesPerLineRegex = new("\\n[ \\t]+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-    private static readonly Regex ExcessiveNewlinesRegex = new("\\n{3,}", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     public static string? Process(
         string? rawText,
@@ -23,8 +22,7 @@ public static class TextProcessingPipeline
             return null;
         }
 
-        string text = rawText.Replace("\r\n", "\n", StringComparison.Ordinal)
-                             .Replace("\r", "\n", StringComparison.Ordinal);
+        string text = rawText.Replace("\u2029", "\n\n", StringComparison.Ordinal).ReplaceLineEndings("\n");
 
         // Strip non-semantic invisible format characters (BOM, ZWSP, soft hyphen, word joiner)
         // before applying rules so line-start Markdown rules match cleanly and Azure is not billed for them.
@@ -61,12 +59,101 @@ public static class TextProcessingPipeline
         cancellationToken.ThrowIfCancellationRequested();
 
         text = HorizontalWhitespaceRegex.Replace(text, " ");
-        text = TrailingSpacesPerLineRegex.Replace(text, "\n");
-        text = LeadingSpacesPerLineRegex.Replace(text, "\n");
-        text = ExcessiveNewlinesRegex.Replace(text, "\n\n");
-        text = text.Trim();
+        string? trimmed = TrimClipboardEdges(UnicodeSanitizer.SanitizeForXml10(text));
+        return trimmed is null ? null : NormalizePauses(trimmed, cancellationToken);
+    }
 
-        return TrimClipboardEdges(UnicodeSanitizer.SanitizeForXml10(text));
+    private static string NormalizePauses(string text, CancellationToken cancellationToken)
+    {
+        if (!text.AsSpan().ContainsAny('\r', '\n'))
+        {
+            return text;
+        }
+
+        var result = new StringBuilder(text.Length);
+        ReadOnlySpan<char> previous = default;
+        bool paragraphBreak = false;
+        foreach (ReadOnlySpan<char> rawLine in text.AsSpan().EnumerateLines())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ReadOnlySpan<char> line = rawLine.Trim();
+            if (IsDecorationOnly(line))
+            {
+                paragraphBreak = true;
+                continue;
+            }
+
+            if (!previous.IsEmpty)
+            {
+                result.Append(GetLineSeparator(previous, line, paragraphBreak));
+            }
+
+            result.Append(line);
+            previous = line;
+            paragraphBreak = false;
+        }
+
+        return result.ToString();
+    }
+
+    private static string GetLineSeparator(ReadOnlySpan<char> left, ReadOnlySpan<char> right, bool paragraphBreak)
+    {
+        if (!right.ContainsAnyExcept(PauseMarks))
+        {
+            return "";
+        }
+
+        // Look through quotes and brackets for punctuation and script, without moving them.
+        while (left.Length > 1 && IsClosingMark(left[^1]))
+        {
+            left = left[..^1].TrimEnd();
+        }
+
+        // Preserve the word boundary used by the chunker even when the next sentence is Chinese.
+        if (IsAsciiSentenceEnd(left[^1]))
+        {
+            return " ";
+        }
+
+        while (right.Length > 1 && IsOpeningMark(right[0]))
+        {
+            right = right[1..].TrimStart();
+        }
+
+        Rune.DecodeLastFromUtf16(left, out Rune last, out _);
+        Rune.DecodeFromUtf16(right, out Rune first, out _);
+        bool compact = UsesCjkSpacing(last) || UsesCjkSpacing(first);
+        if (paragraphBreak && !PauseMarks.Contains(left[^1]))
+        {
+            return compact ? "\u3002" : ". ";
+        }
+
+        return compact ? "" : " ";
+    }
+
+    private static bool UsesCjkSpacing(Rune rune) =>
+        SsmlBuilder.IsCjkCodePoint(rune.Value)
+        || rune.Value is >= 0x3000 and <= 0x30FF or >= 0xFF01 and <= 0xFF60;
+
+    internal static bool IsAsciiSentenceEnd(char c) => c is '.' or '!' or '?';
+
+    private static bool IsOpeningMark(char c) =>
+        c is '"' or '\'' || char.GetUnicodeCategory(c) is UnicodeCategory.OpenPunctuation or UnicodeCategory.InitialQuotePunctuation;
+
+    internal static bool IsClosingMark(char c) =>
+        c is '"' or '\'' || char.GetUnicodeCategory(c) is UnicodeCategory.ClosePunctuation or UnicodeCategory.FinalQuotePunctuation;
+
+    private static bool IsDecorationOnly(ReadOnlySpan<char> line)
+    {
+        foreach (char c in line)
+        {
+            if (!IsDecoration(c))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static string? TrimClipboardEdges(string text)
@@ -122,9 +209,5 @@ public static class TextProcessingPipeline
     }
 
     private static bool IsContextOnlyPunctuation(char c) =>
-        c is '.' or ',' or ';' or ':' or '!' or '?' or '"' or '\''
-            or '\u2013' or '\u2014' or '\u2026' or '\u3001' or '\u3002'
-            or '\uFF01' or '\uFF0C' or '\uFF0E' or '\uFF1A' or '\uFF1B' or '\uFF1F'
-        || char.GetUnicodeCategory(c) is UnicodeCategory.InitialQuotePunctuation or UnicodeCategory.FinalQuotePunctuation
-            or UnicodeCategory.OpenPunctuation or UnicodeCategory.ClosePunctuation;
+        PauseMarks.Contains(c) || IsOpeningMark(c) || IsClosingMark(c);
 }

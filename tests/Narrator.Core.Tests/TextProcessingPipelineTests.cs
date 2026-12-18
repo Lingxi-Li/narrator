@@ -63,6 +63,63 @@ public sealed class TextProcessingPipelineTests
     }
 
     [Fact]
+    public void Process_PreservesHeadingAndListBoundariesWhenStrippingMarkdown()
+    {
+        IReadOnlyList<CompiledTextRule> rules = LoadExampleRules();
+
+        Assert.Equal("\u4F60\u786E\u5B9A\uFF1F\u5F53\u7136\uFF01",
+            TextProcessingPipeline.Process("\u4F60\u786E\u5B9A\uFF1F\n\n---\n\n**\u5F53\u7136\uFF01**", rules));
+        Assert.Equal("\u7ED3\u8BBA\u3002\u5EFA\u8BAE\u4E0A\u7EBF\u3002",
+            TextProcessingPipeline.Process("## \u7ED3\u8BBA\n\n\u5EFA\u8BAE\u4E0A\u7EBF\u3002", rules));
+        Assert.Equal("\u82F9\u679C\u3002\u9999\u8549\u3002\u6A58\u5B50",
+            TextProcessingPipeline.Process("- \u82F9\u679C\n- \u9999\u8549\n- \u6A58\u5B50", rules));
+        Assert.Equal("Intro. Next steps. Check this first. Then ship!",
+            TextProcessingPipeline.Process("Intro\n## **Next steps**\nCheck this\nfirst\n- Then ship!", rules));
+        Assert.Equal("Tasks: write tests. Run them?",
+            TextProcessingPipeline.Process("> Tasks:\n> - [x] write tests\n> - [ ] Run them?", rules));
+        Assert.Equal("Read(). Write()",
+            TextProcessingPipeline.Process("- Read()\n- Write()", rules));
+        Assert.Equal("1. Read the docs. 2. Edit",
+            TextProcessingPipeline.Process("1. Read the\n   docs\n2. Edit", rules));
+        Assert.Equal("A | B. C | D",
+            TextProcessingPipeline.Process("| A | B |\n| C | D |", rules));
+    }
+
+    [Theory]
+    [InlineData("\u4F60\u597D\u3002\n\n\u518D\u89C1\u3002", "\u4F60\u597D\u3002\u518D\u89C1\u3002")]
+    [InlineData("\u8FD9\u662F\u4E00\u4E2A\n\u5B8C\u6574\u7684\u53E5\u5B50\u3002", "\u8FD9\u662F\u4E00\u4E2A\u5B8C\u6574\u7684\u53E5\u5B50\u3002")]
+    [InlineData("Hello.\n\nWorld.", "Hello. World.")]
+    [InlineData("Hello.\n\n\u4F60\u597D\u3002", "Hello. \u4F60\u597D\u3002")]
+    [InlineData("First \r\n \t\r\n\r\n Second\rline", "First. Second line")]
+    [InlineData("First\u2029Second\u2028line", "First. Second line")]
+    [InlineData("Before\n\u2500\u2500\u2500\nAfter", "Before. After")]
+    [InlineData("\u597D\u7684\n\n\uFF01\n\u4E0B\u4E00\u4E2A", "\u597D\u7684\uFF01\u4E0B\u4E00\u4E2A")]
+    [InlineData("He asked, \"Ready?\"\n\nYes!", "He asked, \"Ready?\" Yes!")]
+    [InlineData("\u201C\u597D\uFF01\u201D\n\n\u8D70\u3002", "\u201C\u597D\uFF01\u201D\u8D70\u3002")]
+    [InlineData("\U00020000\n\U00020001\n\n\U00020002", "\U00020000\U00020001\u3002\U00020002")]
+    [InlineData("\u7528 Azure\nSpeech \u6717\u8BFB", "\u7528 Azure Speech \u6717\u8BFB")]
+    public void Process_NormalizesParagraphsWithoutTurningSoftWrapsIntoSentences(string input, string expected)
+    {
+        Assert.Equal(expected, TextProcessingPipeline.Process(input, []));
+    }
+
+    [Fact]
+    public void Process_NormalizesBreaksAfterMultilineReplacements()
+    {
+        var rule = new CompiledTextRule
+        {
+            GroupName = "Custom",
+            Name = "Read section",
+            Pattern = "## A\nB",
+            Replacement = "First\n\nSecond",
+            IsRegex = false,
+            IgnoreCase = false,
+        };
+
+        Assert.Equal("First. Second", TextProcessingPipeline.Process("## A\r\nB", [rule]));
+    }
+
+    [Fact]
     public void Process_InvisibleFormatChars_StrippedBeforeRulesAndReturnsNullIfOnlyInvisible()
     {
         IReadOnlyList<CompiledTextRule> rules = LoadExampleRules();
@@ -70,11 +127,11 @@ public sealed class TextProcessingPipelineTests
         Assert.Null(TextProcessingPipeline.Process("\uFEFF\u200B\u00AD\u2060", rules));
 
         string? processed = TextProcessingPipeline.Process("\uFEFF## Heading\n\u200B- **Item\u00AD**", rules);
-        Assert.Equal("Heading\nItem", processed);
+        Assert.Equal("Heading. Item", processed);
 
         // Block-level Markdown structure runs before inline rules, so inline '#' markers inside code/links/images stay literal.
         string? inlineHashes = TextProcessingPipeline.Process("`## code`\n[## label](https://example.com)\n![## alt](https://example.com/a.png)", rules);
-        Assert.Equal("## code\n## label\n## alt", inlineHashes);
+        Assert.Equal("## code ## label ## alt", inlineHashes);
     }
 
     [Fact]
@@ -85,12 +142,12 @@ public sealed class TextProcessingPipelineTests
 
         const string pipeEdgeCases = "\\| literal \\|\n|x| > |y|\n| a \\|";
         string? processedPipes = TextProcessingPipeline.Process(pipeEdgeCases, rules, logger);
-        Assert.Equal(pipeEdgeCases, processedPipes);
+        Assert.Equal("\\| literal \\| |x| > |y| | a \\|", processedPipes);
         Assert.Empty(logger.Warnings);
 
         string whitespaceHeavy = "| " + new string(' ', 50_000) + "x\n" + new string(' ', 50_000) + "y";
         string? processedWhitespace = TextProcessingPipeline.Process(whitespaceHeavy, rules, logger);
-        Assert.Equal("| x\ny", processedWhitespace);
+        Assert.Equal("| x y", processedWhitespace);
         Assert.Empty(logger.Warnings);
     }
 

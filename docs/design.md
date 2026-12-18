@@ -256,7 +256,7 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
   1. Read raw clipboard text on the UI thread via `IClipboardReader.TryReadText()`.
   2. If `string.IsNullOrWhiteSpace(rawText)`, remain `Idle` and return immediately (silent no-op).
   3. Snapshot the active `AppConfig` and `ISpeechEngine`, create a session `CancellationTokenSource`, transition state to `Preparing`, increment `_generation`, and launch a background `Task` (`_activeSessionTask`).
-  4. On the background thread, run `TextProcessingPipeline.Process` (rules, XML sanitization, and whole-text edge cleanup), honoring the session's `CancellationToken`.
+  4. On the background thread, run `TextProcessingPipeline.Process` (rules, XML sanitization, whole-text edge cleanup, and pause normalization), honoring the session's `CancellationToken`.
   5. If preprocessing returns `null`, return to `Idle` without invoking `ISpeechEngine`; otherwise, split the text and build SSML with `TextChunker` and `SsmlBuilder`.
   6. Transition `Preparing -> Speaking` under `_gate` only if the session is still active and not cancelled; if already cancelled, skip synthesis completely.
   7. For each SSML chunk, call `await engine.SpeakSsmlAsync(chunkSsml, ct)`:
@@ -421,7 +421,7 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
           {
             "name": "Strip Markdown table border pipes",
             "pattern": "(?m)^[ \\t]*\\|(?>[ \\t]+)([^\\n]*\\S)(?>[ \\t]+)\\|[ \\t]*$",
-            "replacement": "$1",
+            "replacement": "\n$1\n",
             "isRegex": true,
             "enabled": true
           },
@@ -435,21 +435,21 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
           {
             "name": "Strip Markdown task list markers",
             "pattern": "(?m)^[ \\t]*[-*+][ \\t]+\\[[ xX]\\][ \\t]+",
-            "replacement": "",
+            "replacement": "\n",
             "isRegex": true,
             "enabled": true
           },
           {
-            "name": "Strip Markdown unordered list markers",
-            "pattern": "(?m)^[ \\t]*[-*+][ \\t]+",
-            "replacement": "",
+            "name": "Separate Markdown list items and strip bullets",
+            "pattern": "(?m)^[ \\t]*(?:[-*+][ \\t]+|(?=[0-9]{1,9}[.)][ \\t]+))",
+            "replacement": "\n",
             "isRegex": true,
             "enabled": true
           },
           {
             "name": "Strip Markdown heading markers",
-            "pattern": "(?m)^[ \\t]{0,3}#{1,6}[ \\t]+",
-            "replacement": "",
+            "pattern": "(?m)^[ \\t]{0,3}#{1,6}[ \\t]+(.*)$",
+            "replacement": "\n$1\n",
             "isRegex": true,
             "enabled": true
           }
@@ -520,6 +520,8 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
 
 - Fine-tuning angle-bracket rules strip whitespace-free angle brackets such as `<prosody>` -> `prosody` and generics such as `Task<string>` -> `Task string`, while preserving comparison expressions (`a < b && c > d`), attribute-bearing tags with spaces (`<prosody rate="1.0">`), and escaped brackets (`\<tag\>`).
 - Structural markers with no spoken value—blockquote prefixes (`> `), table separator rows (`|---|---|`), outer table border pipes on space-padded GFM rows (`| ... |`), horizontal rules (`---`, `***`, `___`), task list checkboxes (`- [x] `), unordered list bullets (`- `, `* `, `+ `), and heading markers (`## `)—are stripped while preserving escaped pipes (`\| literal \|`), inline operators such as `a > b`, `>50%`, `|x| > |y|`, and CLI flags like `-v`.
+- Heading and table row rules add a newline on both sides, while list rules add one before each item, preserving numbers and allowing wrapped lines within an item.
+  Together with the original line endings these produce blank lines for pause normalization without affecting earlier rules.
 - Inline links `[text](url)` and images `![alt](url)` support empty targets (`[text]()`) and one level of balanced parentheses in URLs (`[text](https://example.com/a_(b))`).
 - Nested multi-level parentheses, reference-style links, and double-backslash edge cases are outside the default regex subset and are preserved rather than corrupted.
 - Emphasis rules strip `***bold italic***`, `**bold**`, `__bold__`, `~~strikethrough~~`, `*italic*`, and `_italic_` while preserving word-internal underscores (such as `snake_case_name`) and single-backslash-escaped delimiters (such as `\*literal\*`).
@@ -550,13 +552,13 @@ The pipeline strictly separates plain-text rules, Unicode/XML sanitization, SSML
 
 ### Stage 1: Ordered Plain-Text Rules (`TextProcessingPipeline`)
 
-1. Normalize line endings (`\r\n` and `\r` -> `\n`) and strip non-semantic invisible format characters (`U+00AD` soft hyphen, `U+200B` zero-width space, `U+2060` word joiner, and `U+FEFF` BOM) so they never incur Azure billing or break line-start rules.
+1. Normalize line endings to `\n` (a Unicode paragraph separator becomes `\n\n`) and strip non-semantic invisible format characters (`U+00AD` soft hyphen, `U+200B` zero-width space, `U+2060` word joiner, and `U+FEFF` BOM) so they never incur Azure billing or break line-start rules.
 2. Apply enabled rules flattened in declared order from enabled `textProcessing.groups`:
    - `isRegex == true`: run the precompiled `Regex` (`RegexOptions.CultureInvariant`, optional `RegexOptions.IgnoreCase`, 200 ms match timeout); if `RegexMatchTimeoutException` occurs, log the rule name/index and skip that rule.
    - `isRegex == false`: run `string.Replace` with `Ordinal` or `OrdinalIgnoreCase`.
-3. Normalize whitespace: collapse runs of horizontal whitespace (`[ \t]+`) to a single space, trim trailing spaces per line, collapse 3+ consecutive newlines to `\n\n`, and trim leading/trailing whitespace.
+3. Collapse runs of horizontal whitespace (`[ \t]+`) to a single space.
 
-### Stage 2: Unicode/XML Sanitization and Clipboard Edge Cleanup
+### Stage 2: Unicode/XML Sanitization, Clipboard Edge Cleanup, and Pause Normalization
 
 1. Iterate the string by UTF-16 code units while validating surrogate pairs:
    - Preserve valid surrogate pairs (`char.IsHighSurrogate` followed by `char.IsLowSurrogate`) whose Unicode scalar value is valid in XML 1.0 (`<= 0x10FFFF`).
@@ -566,6 +568,12 @@ The pipeline strictly separates plain-text rules, Unicode/XML sanitization, SSML
    This happens before chunking, never at internal chunk boundaries, and does not modify the system clipboard.
    Separate quotations, punctuation that affects intonation, and meaningful symbols such as the signs in `-50%` and `C++` are preserved.
 3. Return `null` if the result is empty or contains only whitespace, decorations, quotes, brackets, and common sentence punctuation, so `PlaybackCoordinator` skips synthesis entirely.
+4. Trim each line and treat one or more blank or decoration-only lines as a single paragraph boundary.
+   Keep existing punctuation, including punctuation inside closing quotes or brackets; otherwise add `。` at a Chinese boundary or `. ` between English paragraphs.
+   A single line wrap adds no punctuation: join Chinese text directly and separate English words with one space.
+   Keep a space after an ASCII sentence ending even before Chinese text so the chunker can still recognize the boundary.
+   Normalize the whole text before computing chunk budgets and cache keys, without adding SSML breaks for layout.
+   Actual pause lengths still depend on the voice and the time between synthesis requests.
 
 ### Stage 3: SSML-Budget-Aware Chunking (`TextChunker`) and SSML Generation (`SsmlBuilder`)
 
@@ -583,7 +591,7 @@ Splitting algorithm:
 2. Select a preferred split boundary searching backward from the window end (preferring boundaries in the upper half of the window when available):
    - Paragraph break (`\n\n`)
    - Single newline (`\n`)
-   - Sentence-ending punctuation (ASCII `.`, `!`, `?` and CJK full-width `U+3002`, `U+FF01`, `U+FF1F`, followed by whitespace or end for ASCII punctuation)
+   - Sentence-ending punctuation (ASCII `.`, `!`, `?` and CJK full-width `U+3002`, `U+FF01`, `U+FF1F`), including trailing closing quotes and brackets that fit in the window and requiring whitespace or end after ASCII sentence endings
    - Whitespace boundary
    - Hard boundary (never splitting between a valid UTF-16 surrogate pair)
 3. Build SSML for the candidate chunk and check its UTF-8 byte count and estimated duration; if either budget is exceeded, shrink the candidate window using binary search and the same boundary preference until within budget.
@@ -634,7 +642,7 @@ Splitting algorithm:
 3. **`TextProcessingPipelineTests`**:
    - Ordered regex and literal rules, `ignoreCase`, `enabled: false`, regex timeout recovery.
    - Default Markdown and fine-tuning rules: angle-bracket cleanup (`<prosody>`, `Task<string>`, preserving comparisons and escaped `\<tag\>`), structural markers (blockquotes, table separators and border pipes, horizontal rules, task/unordered list bullets, headings), inline links including balanced parentheses `[x](https://example.com/a_(b))` and empty targets `[x]()`, images, inline code, `***bold italic***`, `**bold**`, `__bold__`, `~~strikethrough~~`, `*italic*`, `_italic_`, and preservation of `snake_case_name` and escaped `\*literal\*`.
-   - Whitespace normalization, whole-text edge cleanup after rules and XML sanitization, and preservation of meaningful punctuation and symbols.
+   - Whole-text edge cleanup, paragraph and Markdown boundary normalization, soft line wraps, and preservation of meaningful punctuation and symbols.
 4. **`UnicodeSanitizerTests`**:
    - Strips XML 1.0 illegal control characters (`\u0001`, `\u0000`, `\uFFFE`) and unpaired high/low surrogates while preserving valid surrogate pairs (emoji, CJK Extension B) and `\t`/`\n`/`\r`.
    - Control-only input (`"\u0001\u0002"`) sanitizes to empty and triggers silent no-op.

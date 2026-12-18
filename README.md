@@ -9,6 +9,8 @@ Narrator is a lightweight, headless Windows system tray utility written in C# (.
 - Uses a single Windows global hotkey via an observe-only low-level keyboard hook (`WH_KEYBOARD_LL`, default `Ctrl+Shift+;`) that passes all keystrokes through unchanged and starts reading clipboard text when idle or stops playback immediately when speaking.
 - Performs a silent no-op (no sound, no popup, no Azure request) when the clipboard is empty, whitespace-only, non-text, or empty after text processing.
 - Applies ordered, configurable text and regex replacement rules (including Markdown cleanup and custom pronunciations) before generating XML-safe W3C SSML with optional speech rate, pitch, and CJK/Latin boundary breaks.
+- Reads paragraphs, headings, and list items as adjacent sentences without adding extra pauses for layout.
+  Ordinary line wraps join the surrounding text, keeping spaces between English words.
 - Trims decorative borders, bullets, and matching outer quotes from the clipboard text before splitting it into requests, without changing the clipboard itself.
   Sentence punctuation is kept for intonation but skipped when there is nothing else to read.
 
@@ -61,6 +63,7 @@ Target machines require the .NET 10 Windows Desktop Runtime (x64) and Microsoft 
 - `ssml.cjkLatinBreakMs`: Optional pause duration in milliseconds (`0`–`2000`) inserted at CJK/Latin boundaries (`0` disables breaks).
 - `ssml.maxChunkLength`: Optional maximum characters per synthesis chunk (`200`–`10000`, default `2000`).
 - `textProcessing.groups`: Optional ordered array of rule groups (`name`, optional `description`, optional `enabled` defaulting to `true`, and `rules` array where each rule supports `name`, `pattern`, `replacement`, `isRegex`, `ignoreCase`, and `enabled`).
+  When upgrading an older `config.json`, merge the `Markdown structure` rules from `config.example.json` to keep headings, list items, and table rows distinct from ordinary wrapped lines.
 
 ## Testing
 

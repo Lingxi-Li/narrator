@@ -184,19 +184,26 @@ public static class TextChunker
             }
         }
 
-        // 3. Sentence-ending punctuation (CJK full-width or ASCII followed by whitespace/end)
+        // 3. Keep closing quotes and brackets with the sentence when they fit.
         for (int len = safeMax; len >= minPreferred; len--)
         {
             char c = text[offset + len - 1];
-            if (c == '\u3002' || c == '\uFF01' || c == '\uFF1F')
+            bool fullWidth = c is '\u3002' or '\uFF01' or '\uFF1F';
+            if (!fullWidth && !TextProcessingPipeline.IsAsciiSentenceEnd(c))
             {
-                return len;
+                continue;
             }
 
-            if ((c == '.' || c == '!' || c == '?')
-                && (offset + len == text.Length || char.IsWhiteSpace(text[offset + len])))
+            int end = len;
+            while (end < safeMax && TextProcessingPipeline.IsClosingMark(text[offset + end]))
             {
-                return len;
+                end++;
+            }
+
+            char next = text[offset + end];
+            if (fullWidth ? !TextProcessingPipeline.IsClosingMark(next) : char.IsWhiteSpace(next))
+            {
+                return end;
             }
         }
 

@@ -50,6 +50,32 @@ public sealed class TextChunkerTests
     }
 
     [Fact]
+    public void ChunkToSsml_KeepsClosingMarksWithNormalizedSentences()
+    {
+        AppConfig config = CreateConfig(maxChunkLength: 200);
+        string first = new string('a', 160) + "\u201C\u597D\uFF01\u201D";
+        string second = new string('b', 140) + "(\"Ready?\")";
+        string third = new string('\u4F60', 100) + "\u3002";
+        string? text = TextProcessingPipeline.Process(first + "\n\n" + second + "\n\n" + third, []);
+
+        Assert.NotNull(text);
+        IReadOnlyList<SsmlChunk> chunks = TextChunker.ChunkToSsml(text, config);
+
+        Assert.Equal([first, second, third], chunks.Select(c => c.Text));
+    }
+
+    [Fact]
+    public void ChunkToSsml_PrefersEarlierSentenceWhenClosingQuoteWouldOverflow()
+    {
+        string first = new string('a', 150) + "\u3002";
+        string second = new string('b', 46) + "\u201C\u597D\uFF01\u201D" + new string('c', 50);
+
+        IReadOnlyList<SsmlChunk> chunks = TextChunker.ChunkToSsml(first + second, CreateConfig(maxChunkLength: 200));
+
+        Assert.Equal([first, second], chunks.Select(c => c.Text));
+    }
+
+    [Fact]
     public void ChunkToSsml_PreservesSurrogatePairsAcrossHardSplits()
     {
         AppConfig config = CreateConfig(maxChunkLength: 201);

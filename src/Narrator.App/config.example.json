@@ -70,7 +70,7 @@
           {
             "name": "Strip Markdown table border pipes",
             "pattern": "(?m)^[ \\t]*\\|(?>[ \\t]+)([^\\n]*\\S)(?>[ \\t]+)\\|[ \\t]*$",
-            "replacement": "$1",
+            "replacement": "\n$1\n",
             "isRegex": true,
             "enabled": true
           },
@@ -84,21 +84,21 @@
           {
             "name": "Strip Markdown task list markers",
             "pattern": "(?m)^[ \\t]*[-*+][ \\t]+\\[[ xX]\\][ \\t]+",
-            "replacement": "",
+            "replacement": "\n",
             "isRegex": true,
             "enabled": true
           },
           {
-            "name": "Strip Markdown unordered list markers",
-            "pattern": "(?m)^[ \\t]*[-*+][ \\t]+",
-            "replacement": "",
+            "name": "Separate Markdown list items and strip bullets",
+            "pattern": "(?m)^[ \\t]*(?:[-*+][ \\t]+|(?=[0-9]{1,9}[.)][ \\t]+))",
+            "replacement": "\n",
             "isRegex": true,
             "enabled": true
           },
           {
             "name": "Strip Markdown heading markers",
-            "pattern": "(?m)^[ \\t]{0,3}#{1,6}[ \\t]+",
-            "replacement": "",
+            "pattern": "(?m)^[ \\t]{0,3}#{1,6}[ \\t]+(.*)$",
+            "replacement": "\n$1\n",
             "isRegex": true,
             "enabled": true
           }

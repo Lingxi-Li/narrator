@@ -166,7 +166,10 @@ public sealed class PlaybackCoordinatorTests
     [Fact]
     public async Task OnHotkeyPressed_ValidText_TransitionsIdlePreparingSpeakingIdle()
     {
-        var clipboard = new StubClipboardReader("Hello narrator");
+        // The normalized sentences fit in one 200-character chunk; the original paragraphs do not.
+        string first = new string('a', 120) + ".";
+        string second = new string('b', 78);
+        var clipboard = new StubClipboardReader(first + "\n\n" + second);
         var engine = new FakeSpeechEngine();
         var states = new ConcurrentQueue<PlaybackState>();
         var idleTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -185,8 +188,8 @@ public sealed class PlaybackCoordinatorTests
         coordinator.OnHotkeyPressed();
         await idleTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-        Assert.Single(engine.ReceivedSsml);
-        Assert.Contains("Hello narrator", engine.ReceivedSsml[0]);
+        string ssml = Assert.Single(engine.ReceivedSsml);
+        Assert.Equal(first + " " + second, XElement.Parse(ssml).Value);
         Assert.Equal([PlaybackState.Preparing, PlaybackState.Speaking, PlaybackState.Idle], states.ToArray());
         Assert.Equal(PlaybackState.Idle, coordinator.State);
     }
