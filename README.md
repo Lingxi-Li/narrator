@@ -61,6 +61,9 @@ Target machines require the .NET 10 Windows Desktop Runtime (x64) and Microsoft 
 - `ssml.rate`: Optional Azure `<prosody rate>` value: named (`default`, `x-slow`, `slow`, `medium`, `fast`, `x-fast`), relative percentage (`-50%` to `+100%`), or multiplier (`0.5` to `2.0`).
 - `ssml.pitch`: Optional Azure `<prosody pitch>` value: named, relative percentage (`-50%` to `+50%`), or signed `Hz`/`st` offset.
 - `ssml.cjkLatinBreakMs`: Optional pause duration in milliseconds (`0`–`2000`) inserted at CJK/Latin boundaries (`0` disables breaks).
+- `ssml.maxUtteranceDurationSeconds`: Maximum estimated reading time for the entire processed text, in whole seconds (positive integer, default `30`).
+  If the estimate exceeds this limit, Narrator reads only `Text too long` without sending the original text to Azure or changing the clipboard.
+  The estimate accounts for speech rate and CJK/Latin pauses; it is not a playback timer.
 - `ssml.maxChunkLength`: Optional maximum characters per synthesis chunk (`200`–`10000`, default `2000`).
 - `textProcessing.groups`: Optional ordered array of rule groups (`name`, optional `description`, optional `enabled` defaulting to `true`, and `rules` array where each rule supports `name`, `pattern`, `replacement`, `isRegex`, `ignoreCase`, and `enabled`).
   When upgrading an older `config.json`, merge the `Markdown structure` rules from `config.example.json` to keep headings, list items, and table rows distinct from ordinary wrapped lines.

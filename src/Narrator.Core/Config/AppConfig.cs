@@ -12,6 +12,7 @@ public sealed class AppConfig
     public const string DefaultRate = "1.0";
     public const string DefaultPitch = "default";
     public const int DefaultCjkLatinBreakMs = 0;
+    public const int DefaultMaxUtteranceDurationSeconds = 30;
     public const int DefaultMaxChunkLength = 2000;
     public const string PlaceholderKey = "YOUR_AZURE_SPEECH_KEY";
 
@@ -44,6 +45,7 @@ public sealed class SsmlConfig
     public required bool IsDefaultRate { get; init; }
     public required bool IsDefaultPitch { get; init; }
     public required int CjkLatinBreakMs { get; init; }
+    public required int MaxUtteranceDurationSeconds { get; init; }
     public required int MaxChunkLength { get; init; }
 }
 

@@ -23,6 +23,7 @@
     "rate": "1.0",
     "pitch": "default",
     "cjkLatinBreakMs": 0,
+    "maxUtteranceDurationSeconds": 30,
     "maxChunkLength": 5000
   },
   "textProcessing": {

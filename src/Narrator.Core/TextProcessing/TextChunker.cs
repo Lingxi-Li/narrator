@@ -9,6 +9,12 @@ public static class TextChunker
     public const int MaxSsmlUtf8Bytes = 48_000;
     public const int MaxEstimatedDurationMs = 360_000;
 
+    internal static bool ExceedsUtteranceLimit(string text, SsmlConfig ssmlConfig, CancellationToken cancellationToken)
+    {
+        double estimatedMs = EstimateDurationMs(text, breakCount: null, ssmlConfig, cancellationToken);
+        return TimeSpan.FromMilliseconds(estimatedMs) > TimeSpan.FromSeconds(ssmlConfig.MaxUtteranceDurationSeconds);
+    }
+
     public static IReadOnlyList<SsmlChunk> ChunkToSsml(
         string sanitizedText,
         AppConfig config,
@@ -101,13 +107,22 @@ public static class TextChunker
         return results;
     }
 
-    internal static double EstimateDurationMs(string text, int breakCount, SsmlConfig ssmlConfig)
+    internal static double EstimateDurationMs(
+        string text,
+        int? breakCount,
+        SsmlConfig ssmlConfig,
+        CancellationToken cancellationToken = default)
     {
         double baseSpeechMs = 0.0;
+        double pauseMs = (double)(breakCount ?? 0) * ssmlConfig.CjkLatinBreakMs;
+        // Before chunking there is no SSML yet, so count the same breaks without building it.
+        bool estimateBreaks = breakCount is null && ssmlConfig.CjkLatinBreakMs > 0;
+        int lastSignificant = 0;
         int index = 0;
 
         while (index < text.Length)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             int codePoint = char.ConvertToUtf32(text, index);
             int charLen = codePoint > 0xFFFF ? 2 : 1;
 
@@ -116,11 +131,20 @@ public static class TextChunker
                 baseSpeechMs += SsmlBuilder.IsCjkCodePoint(codePoint) ? 300.0 : 100.0;
             }
 
+            if (estimateBreaks && codePoint is not (' ' or '\t'))
+            {
+                if (SsmlBuilder.IsCjkLatinBoundary(lastSignificant, codePoint))
+                {
+                    pauseMs += ssmlConfig.CjkLatinBreakMs;
+                }
+
+                lastSignificant = codePoint;
+            }
+
             index += charLen;
         }
 
         double rateMultiplier = Math.Max(0.5, ssmlConfig.EffectiveRateMultiplier);
-        double pauseMs = (double)breakCount * ssmlConfig.CjkLatinBreakMs;
         return (baseSpeechMs / rateMultiplier) + pauseMs;
     }
 

@@ -35,6 +35,16 @@ public sealed class TextChunkerTests
     }
 
     [Fact]
+    public void ExceedsUtteranceLimit_ExactLimitAtFractionalRateIsAllowed()
+    {
+        SsmlConfig ssml = CreateConfig(rate: "0.7").Ssml;
+        string text = new('\u4E2D', 70);
+
+        Assert.False(TextChunker.ExceedsUtteranceLimit(text, ssml, CancellationToken.None));
+        Assert.True(TextChunker.ExceedsUtteranceLimit(text + "a", ssml, CancellationToken.None));
+    }
+
+    [Fact]
     public void ChunkToSsml_PrefersParagraphAndSentenceBoundaries()
     {
         AppConfig config = CreateConfig(maxChunkLength: 200);
@@ -142,6 +152,7 @@ public sealed class TextChunkerTests
                 IsDefaultRate = true,
                 IsDefaultPitch = true,
                 CjkLatinBreakMs = 0,
+                MaxUtteranceDurationSeconds = AppConfig.DefaultMaxUtteranceDurationSeconds,
                 MaxChunkLength = 200,
             },
             TextRules = Array.Empty<CompiledTextRule>(),

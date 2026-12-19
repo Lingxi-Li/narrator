@@ -267,6 +267,12 @@ public static class ConfigLoader
             errors.Add($"ssml.cjkLatinBreakMs must be between 0 and 2000 (got {cjkLatinBreakMs}).");
         }
 
+        int maxUtteranceDurationSeconds = raw.Ssml?.MaxUtteranceDurationSeconds ?? AppConfig.DefaultMaxUtteranceDurationSeconds;
+        if (maxUtteranceDurationSeconds <= 0)
+        {
+            errors.Add($"ssml.maxUtteranceDurationSeconds must be a positive integer (got {maxUtteranceDurationSeconds}).");
+        }
+
         int maxChunkLength = raw.Ssml?.MaxChunkLength ?? AppConfig.DefaultMaxChunkLength;
         if (maxChunkLength < 200 || maxChunkLength > 10000)
         {
@@ -391,6 +397,7 @@ public static class ConfigLoader
                 IsDefaultRate = isDefaultRate,
                 IsDefaultPitch = isDefaultPitch,
                 CjkLatinBreakMs = cjkLatinBreakMs,
+                MaxUtteranceDurationSeconds = maxUtteranceDurationSeconds,
                 MaxChunkLength = maxChunkLength,
             },
             TextRules = compiledRules,
@@ -585,6 +592,7 @@ public static class ConfigLoader
         public string? Rate { get; set; }
         public string? Pitch { get; set; }
         public int? CjkLatinBreakMs { get; set; }
+        public int? MaxUtteranceDurationSeconds { get; set; }
         public int? MaxChunkLength { get; set; }
     }
 

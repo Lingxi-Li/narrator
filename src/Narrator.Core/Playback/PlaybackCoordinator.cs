@@ -309,6 +309,11 @@ public sealed class PlaybackCoordinator : IUnexpectedExceptionSource
                 return;
             }
 
+            if (TextChunker.ExceedsUtteranceLimit(processed, config.Ssml, ct))
+            {
+                processed = "Text too long";
+            }
+
             IReadOnlyList<SsmlChunk> chunks = TextChunker.ChunkToSsml(processed, config, ct);
             if (chunks.Count == 0)
             {

@@ -69,6 +69,10 @@ public static class SsmlBuilder
             || (codePoint >= '0' && codePoint <= '9');
     }
 
+    internal static bool IsCjkLatinBoundary(int previous, int current) =>
+        (IsCjkCodePoint(previous) && IsAsciiAlphanumeric(current))
+        || (IsAsciiAlphanumeric(previous) && IsCjkCodePoint(current));
+
     private static int AppendContentNodes(XElement container, string text, int cjkLatinBreakMs)
     {
         if (text.Length == 0)
@@ -85,7 +89,7 @@ public static class SsmlBuilder
         string breakTime = $"{cjkLatinBreakMs}ms";
         var buffer = new StringBuilder(text.Length);
         var pendingHorizontalWhitespace = new StringBuilder();
-        CharClass lastSignificant = CharClass.Other;
+        int lastSignificant = 0;
         int breakCount = 0;
 
         int index = 0;
@@ -101,11 +105,7 @@ public static class SsmlBuilder
                 continue;
             }
 
-            CharClass current = Classify(codePoint);
-            bool isCjkLatinBoundary = (lastSignificant == CharClass.Cjk && current == CharClass.Latin)
-                                   || (lastSignificant == CharClass.Latin && current == CharClass.Cjk);
-
-            if (isCjkLatinBoundary)
+            if (IsCjkLatinBoundary(lastSignificant, codePoint))
             {
                 if (buffer.Length > 0)
                 {
@@ -125,7 +125,7 @@ public static class SsmlBuilder
             }
 
             buffer.Append(text, index, charLen);
-            lastSignificant = current;
+            lastSignificant = codePoint;
             index += charLen;
         }
 
@@ -140,27 +140,5 @@ public static class SsmlBuilder
         }
 
         return breakCount;
-    }
-
-    private static CharClass Classify(int codePoint)
-    {
-        if (IsCjkCodePoint(codePoint))
-        {
-            return CharClass.Cjk;
-        }
-
-        if (IsAsciiAlphanumeric(codePoint))
-        {
-            return CharClass.Latin;
-        }
-
-        return CharClass.Other;
-    }
-
-    private enum CharClass
-    {
-        Other = 0,
-        Cjk = 1,
-        Latin = 2,
     }
 }

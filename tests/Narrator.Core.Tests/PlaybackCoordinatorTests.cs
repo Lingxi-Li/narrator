@@ -8,7 +8,9 @@ namespace Narrator.Core.Tests;
 
 public sealed class PlaybackCoordinatorTests
 {
-    private static AppConfig CreateConfig(string rulesJson = "[]", int maxChunkLength = 200)
+    private const string MultiChunkSsml = """{ "maxChunkLength": 200, "maxUtteranceDurationSeconds": 60 }""";
+
+    private static AppConfig CreateConfig(string rulesJson = "[]", string ssmlJson = """{ "maxChunkLength": 200 }""")
     {
         string json = $$"""
             {
@@ -16,9 +18,7 @@ public sealed class PlaybackCoordinatorTests
                 "region": "southeastasia",
                 "resources": [{ "name": "Primary", "key": "test-key" }]
               },
-              "ssml": {
-                "maxChunkLength": {{maxChunkLength}}
-              },
+              "ssml": {{ssmlJson}},
               "textProcessing": {
                 "groups": [
                   {
@@ -194,6 +194,57 @@ public sealed class PlaybackCoordinatorTests
         Assert.Equal(PlaybackState.Idle, coordinator.State);
     }
 
+    [Theory]
+    [InlineData('\u4E2D', 100, false)]
+    [InlineData('\u4E2D', 101, true)]
+    [InlineData('a', 301, true)]
+    public async Task OnHotkeyPressed_DefaultLimitChecksWholeProcessedTextBeforeChunking(char character, int count, bool tooLong)
+    {
+        string text = new(character, count);
+        AppConfig config = CreateConfig("""
+            [
+              { "pattern": "prefix:", "replacement": "" },
+              { "pattern": "Text too long", "replacement": "changed" }
+            ]
+            """);
+
+        string spoken = await SpeakSingleChunkAsync("prefix:" + text, config);
+
+        Assert.Equal(tooLong ? "Text too long" : text, spoken);
+    }
+
+    [Theory]
+    [InlineData(800, "\u4E2DA")]
+    [InlineData(801, "Text too long")]
+    public async Task OnHotkeyPressed_CustomLimitScalesSpeechButNotCjkLatinPauses(int breakMs, string expected)
+    {
+        AppConfig config = CreateConfig(ssmlJson: $$"""
+            { "rate": "2.0", "cjkLatinBreakMs": {{breakMs}}, "maxUtteranceDurationSeconds": 1 }
+            """);
+
+        Assert.Equal(expected, await SpeakSingleChunkAsync("\u4E2D A", config));
+    }
+
+    private static async Task<string> SpeakSingleChunkAsync(string clipboardText, AppConfig config)
+    {
+        var engine = new FakeSpeechEngine();
+        var coordinator = new PlaybackCoordinator(new StubClipboardReader(clipboardText));
+        var idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        coordinator.StateChanged += state =>
+        {
+            if (state == PlaybackState.Idle)
+            {
+                idle.TrySetResult();
+            }
+        };
+        coordinator.Configure(config, engine);
+
+        coordinator.OnHotkeyPressed();
+        await idle.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        return XElement.Parse(Assert.Single(engine.ReceivedSsml)).Value;
+    }
+
     [Fact]
     public async Task OnHotkeyPressed_WhileSpeaking_StaysStoppingUntilBothSpeakAndStopFinish()
     {
@@ -268,7 +319,7 @@ public sealed class PlaybackCoordinatorTests
                 idleReached.TrySetResult();
             }
         };
-        coordinator.Configure(CreateConfig(maxChunkLength: 200), engine);
+        coordinator.Configure(CreateConfig(ssmlJson: MultiChunkSsml), engine);
 
         coordinator.OnHotkeyPressed();
         await idleReached.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -301,7 +352,7 @@ public sealed class PlaybackCoordinatorTests
                 idleReached.TrySetResult();
             }
         };
-        coordinator.Configure(CreateConfig(maxChunkLength: 200), engine);
+        coordinator.Configure(CreateConfig(ssmlJson: MultiChunkSsml), engine);
 
         coordinator.OnHotkeyPressed();
         await idleReached.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -364,7 +415,7 @@ public sealed class PlaybackCoordinatorTests
                 idleReached.TrySetResult();
             }
         };
-        coordinator.Configure(CreateConfig(maxChunkLength: 200), engine);
+        coordinator.Configure(CreateConfig(ssmlJson: MultiChunkSsml), engine);
 
         coordinator.OnHotkeyPressed();
         await idleReached.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -391,7 +442,7 @@ public sealed class PlaybackCoordinatorTests
                 idleTcs.TrySetResult();
             }
         };
-        coordinator.Configure(CreateConfig(maxChunkLength: 200), engine);
+        coordinator.Configure(CreateConfig(ssmlJson: MultiChunkSsml), engine);
 
         async Task RunUtteranceAsync(params SpeechSynthesisOutcome[] chunkOutcomes)
         {
@@ -489,7 +540,7 @@ public sealed class PlaybackCoordinatorTests
 
         var player = new FakeAudioPlayer();
         var coordinator = new PlaybackCoordinator(clipboard, audioPlayer: player);
-        coordinator.Configure(CreateConfig(maxChunkLength: 200), engine);
+        coordinator.Configure(CreateConfig(ssmlJson: MultiChunkSsml), engine);
 
         async Task RunAndWaitIdleAsync()
         {
@@ -761,7 +812,7 @@ public sealed class PlaybackCoordinatorTests
 
         var player = new FakeAudioPlayer();
         var coordinator = new PlaybackCoordinator(clipboard, audioPlayer: player);
-        coordinator.Configure(CreateConfig(maxChunkLength: 200), engine);
+        coordinator.Configure(CreateConfig(ssmlJson: MultiChunkSsml), engine);
 
         async Task RunAndWaitIdleAsync()
         {
@@ -818,7 +869,7 @@ public sealed class PlaybackCoordinatorTests
             onSpeakChunk: (_, _) => Task.FromResult(new SpeechChunkResult(SpeechSynthesisOutcome.Completed, wav)));
         var player = new FakeAudioPlayer();
         var coordinator = new PlaybackCoordinator(clipboard, audioPlayer: player);
-        coordinator.Configure(CreateConfig(maxChunkLength: 200), engine);
+        coordinator.Configure(CreateConfig(ssmlJson: MultiChunkSsml), engine);
 
         async Task RunAndWaitIdleAsync()
         {

@@ -257,7 +257,9 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
   2. If `string.IsNullOrWhiteSpace(rawText)`, remain `Idle` and return immediately (silent no-op).
   3. Snapshot the active `AppConfig` and `ISpeechEngine`, create a session `CancellationTokenSource`, transition state to `Preparing`, increment `_generation`, and launch a background `Task` (`_activeSessionTask`).
   4. On the background thread, run `TextProcessingPipeline.Process` (rules, XML sanitization, whole-text edge cleanup, and pause normalization), honoring the session's `CancellationToken`.
-  5. If preprocessing returns `null`, return to `Idle` without invoking `ISpeechEngine`; otherwise, split the text and build SSML with `TextChunker` and `SsmlBuilder`.
+  5. If preprocessing returns `null`, return to `Idle` without invoking `ISpeechEngine`.
+     Otherwise, check the estimated duration of the whole utterance before splitting it into SSML chunks or checking the audio cache.
+     If it exceeds `ssml.maxUtteranceDurationSeconds`, use the literal `Text too long` instead, without reapplying text rules, modifying the clipboard, or sending any of the original text to Azure.
   6. Transition `Preparing -> Speaking` under `_gate` only if the session is still active and not cancelled; if already cancelled, skip synthesis completely.
   7. For each SSML chunk, call `await engine.SpeakSsmlAsync(chunkSsml, ct)`:
      - On `SpeechSynthesisOutcome.Completed`: clear any latched `ActiveAlert` (guarded by `_configGeneration`) and proceed to the next chunk.
@@ -374,6 +376,7 @@ Separating platform-independent logic into `Narrator.Core` allows unit testing o
     "rate": "1.0",
     "pitch": "default",
     "cjkLatinBreakMs": 0,
+    "maxUtteranceDurationSeconds": 30,
     "maxChunkLength": 5000
   },
   "textProcessing": {
@@ -541,6 +544,7 @@ Deserialization uses `System.Text.Json` with `PropertyNameCaseInsensitive = true
 | `ssml.rate` | No | `"1.0"` | Azure-supported `<prosody rate>`: named (`default`, `x-slow`, `slow`, `medium`, `fast`, `x-fast`), relative percentage in `[-50%, +100%]` (per Azure's contract, `+` is optional so `"50%"` means `+50%` / 1.5x and `"100%"` means `+100%` / 2.0x), or positive decimal multiplier in `[0.5, 2.0]`. |
 | `ssml.pitch` | No | `"default"` | Azure-supported `<prosody pitch>`: named (`default`, `x-low`, `low`, `medium`, `high`, `x-high`), relative percentage in `[-50%, +50%]`, or signed Hz/semitone offset (`^[+-]\d+(\.\d+)?(Hz\|st)$`). |
 | `ssml.cjkLatinBreakMs` | No | `0` | Integer in `[0, 2000]`. |
+| `ssml.maxUtteranceDurationSeconds` | No | `30` | Positive integer; applies to the estimated duration of the whole processed text. |
 | `ssml.maxChunkLength` | No | `2000` | Integer in `[200, 10000]`. |
 | `textProcessing.groups` | No | `[]` | Ordered array of rule groups (`name` required non-empty string, optional `description`, optional `enabled` defaulting to `true`, and required `rules` array, which may be empty `[]`); unmapped keys directly under `textProcessing` (such as legacy `rules`) are rejected; each enabled rule in an enabled group requires non-empty `pattern` (compiled with a 200 ms match timeout when `isRegex` is `true`); `replacement` defaults to `""`, `isRegex` to `false`, `ignoreCase` to `false`, `enabled` to `true`. |
 
@@ -576,6 +580,9 @@ The pipeline strictly separates plain-text rules, Unicode/XML sanitization, SSML
    Actual pause lengths still depend on the voice and the time between synthesis requests.
 
 ### Stage 3: SSML-Budget-Aware Chunking (`TextChunker`) and SSML Generation (`SsmlBuilder`)
+
+The whole-utterance limit uses the same rate-aware estimate as the per-chunk duration budget below, counting CJK/Latin pauses before generating SSML.
+An estimate equal to the limit is allowed; actual playback is not cut off by a timer.
 
 Azure AI Speech enforces a **64 KB WebSocket SSML payload limit** and a **10-minute audio duration limit** per synthesis request.
 Chunking enforces three budgets per chunk to stay well below payload limits and heuristically limit per-chunk audio duration:
@@ -635,7 +642,7 @@ Splitting algorithm:
    - Full valid config, `config.example.json` (with test key substituted), minimal config defaults, JSON comments and trailing commas.
    - Azure voice names with colons (e.g., `en-US-Ava:DragonHDLatestNeural`) and rejection of XML-invalid characters or overly long voice names.
    - Validation of Azure `rate` semantics: accepts `"-50%"`, `"0%"`, `"50%"`, `"+100%"`, `"0.5"`, `"2.0"`; rejects `"-51%"`, `"101%"`, `"+150%"`, `"0.4"`, `"2.1"`.
-   - Validation failures: missing/placeholder key, invalid region, invalid hotkey, invalid regex, invalid `pitch`, out-of-range `cjkLatinBreakMs`/`maxChunkLength`.
+   - Validation failures: missing/placeholder key, invalid region, invalid hotkey, invalid regex, invalid `pitch`, out-of-range `cjkLatinBreakMs`/`maxChunkLength`, and non-positive `maxUtteranceDurationSeconds`.
 2. **`HotkeyParserTests`**:
    - Default `Ctrl+Shift+;`, modifier aliases, case insensitivity, OEM punctuation including literal `+`, function keys, alphanumeric keys, and standalone non-typing function/utility keys (`F1`–`F24`, `Pause`, `ScrollLock`/`Scroll`).
    - Rejections: empty string, modifierless typing/navigation keys (such as `A`, `;`, `Space`, `Enter`), duplicate modifier, unknown key, multiple keys.
@@ -656,6 +663,7 @@ Splitting algorithm:
    - CJK/Latin `<break time="...ms"/>` insertion in both directions (adjacent and space-separated, using `\u4E2D\u6587` escapes), disabled when `0`, safe with XML entities (`\u4E2D\u6587&English`).
 7. **`PlaybackCoordinatorTests`**:
    - Empty, whitespace, control-only (`\u0001`), decoration-only, sentence-punctuation-only, and emptied-after-rules clipboard inputs -> zero synthesis calls.
+   - Whole-utterance duration at and above the limit, including multi-chunk input, text rules, speech rate, and CJK/Latin pauses.
    - Outer decorations do not change chunk budgets or cache matches; decorations inside the text survive even at a chunk boundary.
    - Valid text -> transitions `Idle -> Preparing -> Speaking -> Idle` and dispatches expected SSML.
    - Hotkey during `Preparing` (cancellation before SDK invocation) -> never calls `SpeakSsmlAsync`, returns cleanly to `Idle`.

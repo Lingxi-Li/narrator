@@ -40,6 +40,7 @@ public sealed class ConfigLoaderTests
         Assert.Equal("default", config.Ssml.Pitch);
         Assert.True(config.Ssml.IsDefaultPitch);
         Assert.Equal(0, config.Ssml.CjkLatinBreakMs);
+        Assert.Equal(30, config.Ssml.MaxUtteranceDurationSeconds);
         Assert.Equal(2000, config.Ssml.MaxChunkLength);
         Assert.Equal(HotkeyModifiers.Control | HotkeyModifiers.Shift, config.Hotkey.Modifiers);
         Assert.Equal(0xBAu, config.Hotkey.VirtualKey);
@@ -66,6 +67,7 @@ public sealed class ConfigLoaderTests
         Assert.Equal(0x7Cu, result.Config.Hotkey.VirtualKey);
         Assert.Equal(["TscShellContainerClass"], result.Config.HotkeyRehookWindowClasses);
         Assert.Equal(0, result.Config.Ssml.CjkLatinBreakMs);
+        Assert.Equal(30, result.Config.Ssml.MaxUtteranceDurationSeconds);
         Assert.Equal(5000, result.Config.Ssml.MaxChunkLength);
         Assert.Equal(16, result.Config.TextRules.Count);
     }
@@ -171,6 +173,7 @@ public sealed class ConfigLoaderTests
               "ssml": {
                 "pitch": "+200%",
                 "cjkLatinBreakMs": 5000,
+                "maxUtteranceDurationSeconds": 0,
                 "maxChunkLength": 50
               },
               "textProcessing": {
@@ -196,6 +199,7 @@ public sealed class ConfigLoaderTests
         Assert.Contains(result.Errors, e => e.Contains("modifier", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(result.Errors, e => e.Contains("ssml.pitch", StringComparison.Ordinal));
         Assert.Contains(result.Errors, e => e.Contains("ssml.cjkLatinBreakMs", StringComparison.Ordinal));
+        Assert.Contains(result.Errors, e => e.Contains("ssml.maxUtteranceDurationSeconds", StringComparison.Ordinal));
         Assert.Contains(result.Errors, e => e.Contains("ssml.maxChunkLength", StringComparison.Ordinal));
         Assert.Contains(result.Errors, e => e.Contains("BadRegex", StringComparison.Ordinal));
     }
