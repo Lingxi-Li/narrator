@@ -23,7 +23,7 @@ Narrator is a lightweight, headless Windows system tray utility written in C# (.
 
 ## Setup and Running
 
-1. Build or publish the solution (self-contained `win-x64` publish to `dist\`, enabled by default in `Narrator.App.csproj`):
+1. Build or publish the solution (compressed single-file self-contained `win-x64` publish to `dist\`, enabled by default in `Narrator.App.csproj`):
 
 ```powershell
 dotnet publish src\Narrator.App\Narrator.App.csproj -c Release -r win-x64 -o dist
@@ -37,13 +37,13 @@ dotnet publish src\Narrator.App\Narrator.App.csproj -c Release -r win-x64 -o dis
 
 ## Packaging
 
-Create a portable self-contained zip archive directly from an existing `dist\` directory without rebuilding:
+Create a portable single-file self-contained zip archive directly from an existing `dist\` directory without rebuilding:
 
 ```powershell
 pwsh -File scripts\package-dist.ps1
 ```
 
-The script reads `dist\Narrator.deps.json` to package only the minimal self-contained runtime file set from `dist\` together with `src\Narrator.App\config.example.json` written as `config.json` inside `release\Narrator-win-x64.zip`.
+The script reads the embedded runtime manifest in `dist\Narrator.exe` to package only `Narrator.exe` and its required external native files from `dist\` together with `src\Narrator.App\config.example.json` written as `config.json` inside `release\Narrator-win-x64.zip`.
 Target machines do not require a separate .NET runtime installation, only Microsoft Visual C++ Redistributable (x64).
 
 ## Configuration Reference
