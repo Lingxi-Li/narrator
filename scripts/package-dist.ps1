@@ -187,12 +187,13 @@ function Get-MinimalRuntimeFiles {
     }
 
     $runtimeOptions = $runtimeOptionsProp.Value
-    if ($null -ne $runtimeOptions.PSObject.Properties['includedFrameworks']) {
-        throw "Expected a framework-dependent publish in '$CanonicalDistDir', but 'includedFrameworks' was found in Narrator.runtimeconfig.json."
+    if ($null -ne $runtimeOptions.PSObject.Properties['frameworks'] -or $null -ne $runtimeOptions.PSObject.Properties['framework']) {
+        throw "Expected a self-contained publish in '$CanonicalDistDir', but a framework-dependent target framework declaration was found in Narrator.runtimeconfig.json."
     }
 
-    if ($null -eq $runtimeOptions.PSObject.Properties['frameworks'] -and $null -eq $runtimeOptions.PSObject.Properties['framework']) {
-        throw "Expected a framework-dependent publish in '$CanonicalDistDir', but no target framework declaration was found in Narrator.runtimeconfig.json."
+    $includedFrameworksProp = $runtimeOptions.PSObject.Properties['includedFrameworks']
+    if ($null -eq $includedFrameworksProp -or -not ($includedFrameworksProp.Value -is [System.Array]) -or $includedFrameworksProp.Value.Length -eq 0) {
+        throw "Expected a self-contained publish in '$CanonicalDistDir', but no 'includedFrameworks' declaration was found in Narrator.runtimeconfig.json."
     }
 
     $deps = (Get-Content -LiteralPath $depsPath -Raw -Encoding UTF8) | ConvertFrom-Json
@@ -268,6 +269,12 @@ function Get-MinimalRuntimeFiles {
 
                 [void]$relativeFiles.Add($relativePath)
             }
+        }
+    }
+
+    foreach ($requiredHostFile in @('hostfxr.dll', 'hostpolicy.dll', 'coreclr.dll')) {
+        if (-not $relativeFiles.Contains($requiredHostFile)) {
+            throw "Expected a self-contained publish in '$CanonicalDistDir', but '$requiredHostFile' was not declared in Narrator.deps.json."
         }
     }
 

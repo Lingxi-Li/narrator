@@ -6,10 +6,10 @@ For changes that affect the running application, follow this workflow by default
 
 1. If this checkout's `dist\Narrator.exe` is running in the current Windows session, stop it and wait for it to exit.
    Verify the full executable path and target the specific PID, never the process name, to avoid stopping Windows Narrator.
-2. Publish the Windows x64 Release build from the repository root, preserving `dist\config.json`:
+2. Publish the self-contained Windows x64 Release build from the repository root, preserving `dist\config.json`:
 
    ```powershell
-   dotnet publish src\Narrator.App\Narrator.App.csproj -c Release -r win-x64 --self-contained false -o dist
+   dotnet publish src\Narrator.App\Narrator.App.csproj -c Release -r win-x64 -o dist
    ```
 
 3. Only after a successful publish, restart the instance you stopped using `dist\Narrator.exe` with `dist\` as its working directory.

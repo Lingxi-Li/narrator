@@ -17,16 +17,16 @@ Narrator is a lightweight, headless Windows system tray utility written in C# (.
 ## Prerequisites
 
 - Windows 10/11 (x64)
-- .NET 10 SDK (`net10.0-windows` / `Microsoft.WindowsDesktop.App 10.0`)
+- .NET 10 SDK (only required to build from source; published builds are self-contained)
 - Microsoft Visual C++ Redistributable (x64), required by the native `Microsoft.CognitiveServices.Speech` SDK binaries
 - An Azure AI Speech resource (subscription key and region)
 
 ## Setup and Running
 
-1. Build or publish the solution (framework-dependent `win-x64` publish to `dist\`):
+1. Build or publish the solution (self-contained `win-x64` publish to `dist\`, enabled by default in `Narrator.App.csproj`):
 
 ```powershell
-dotnet publish src\Narrator.App\Narrator.App.csproj -c Release -r win-x64 --self-contained false -o dist
+dotnet publish src\Narrator.App\Narrator.App.csproj -c Release -r win-x64 -o dist
 ```
 
 2. Copy `src\Narrator.App\config.example.json` to `config.json` in the executable output directory (for example, `dist\config.json`).
@@ -37,14 +37,14 @@ dotnet publish src\Narrator.App\Narrator.App.csproj -c Release -r win-x64 --self
 
 ## Packaging
 
-Create a portable framework-dependent zip archive directly from an existing `dist\` directory without rebuilding:
+Create a portable self-contained zip archive directly from an existing `dist\` directory without rebuilding:
 
 ```powershell
 pwsh -File scripts\package-dist.ps1
 ```
 
-The script reads `dist\Narrator.deps.json` to package only the minimal runtime file set from `dist\` together with `src\Narrator.App\config.example.json` written as `config.json` inside `release\Narrator-win-x64.zip`.
-Target machines require the .NET 10 Windows Desktop Runtime (x64) and Microsoft Visual C++ Redistributable (x64).
+The script reads `dist\Narrator.deps.json` to package only the minimal self-contained runtime file set from `dist\` together with `src\Narrator.App\config.example.json` written as `config.json` inside `release\Narrator-win-x64.zip`.
+Target machines do not require a separate .NET runtime installation, only Microsoft Visual C++ Redistributable (x64).
 
 ## Configuration Reference
 

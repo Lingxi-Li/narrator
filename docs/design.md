@@ -23,6 +23,7 @@ It runs solely as a Windows system tray icon with no main window and responds to
 ## 2. Technology Stack and Solution Layout
 
 - **SDK and Target Frameworks**: .NET 10 SDK (`net10.0-windows` for `Narrator.App` and `Narrator.App.Tests`; `net10.0` for `Narrator.Core` and `Narrator.Core.Tests`).
+- **Publishing**: `Narrator.App` defaults to self-contained `win-x64` builds and publishing (`RuntimeIdentifier=win-x64`, `SelfContained=true`, `SatelliteResourceLanguages=en-US`) so running instances are isolated from background shared .NET runtime upgrades without bundling unused locale satellites.
 - **Compiler Settings**: C# with `<Nullable>enable</Nullable>`, `<ImplicitUsings>enable</ImplicitUsings>`, and `<TreatWarningsAsErrors>true</TreatWarningsAsErrors>`.
 - **Packages**:
   - `Narrator.App`: `Microsoft.CognitiveServices.Speech` (`1.53.1`).
